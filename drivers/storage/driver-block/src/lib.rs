@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only AND MIT
 mod ring;
+mod wake;
 
 use std::cmp;
 use std::collections::BTreeMap;

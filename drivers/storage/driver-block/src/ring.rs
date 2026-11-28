@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::fmt::Write;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::pin::{pin, Pin};
+use std::pin::pin;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Mutex, RwLock};
 
 use common::dma::Dma;
@@ -17,8 +18,8 @@ use redox_rings::op::{
     DiskOpCqe, DiskOpKind, DiskOpSqe, RingCallVerb, RingSetupFlags, RingSetupParams,
     RING_MAX_CQ_ENTRIES, RING_MAX_SQ_ENTRIES,
 };
-use redox_rings::raw::RingPushError;
-use redox_rings::sync::{BlockingConsumer, BlockingProducer, FutexWaitResult, WaitNotifyAsync};
+use redox_rings::raw::{RingPopError, RingPushError};
+use redox_rings::sync::{BlockingConsumer, BlockingProducer};
 use redox_scheme::scheme::{register_scheme_inner, SchemeAsync, SchemeState};
 use redox_scheme::{
     CallerCtx, OpenResult, RecvFdRequest, RequestKind, Response, SignalBehavior, Socket,
@@ -27,42 +28,17 @@ use scheme_utils::HandleMap;
 use syscall::dirent::DirentBuf;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
-    Error, FmoveFdFlags, Result, Stat, TimeSpec, EACCES, EAGAIN, EBADF, EINTR, EINVAL, EISDIR,
-    ENOENT, ENOLCK, EOPNOTSUPP, EOVERFLOW, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
+    Error, FmoveFdFlags, Result, Stat, EACCES, EAGAIN, EBADF, EINTR, EINVAL, EISDIR, ENOENT,
+    ENOLCK, EOPNOTSUPP, EOVERFLOW, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
 };
 use zerocopy::TryFromBytes;
 
 use super::Disk;
-use crate::{EventSource, PhysAddr};
-
-struct RingEventSource<'a, Ev: EventSource>(Mutex<Pin<&'a mut Ev>>);
-
-impl<'a, Ev: EventSource> WaitNotifyAsync for RingEventSource<'a, Ev> {
-    async fn wait_on_tail(
-        &self,
-        _expected_tail: u32,
-        _deadline_opt: Option<&TimeSpec>,
-    ) -> FutexWaitResult {
-        self.0.lock().unwrap().as_mut().next().await;
-        FutexWaitResult::Waited
-    }
-
-    fn notify_on_tail(&self) {
-        unimplemented!("notify_on_tail is not implemented for RingEventSource")
-    }
-
-    async fn wait_on_head(
-        &self,
-        _expected_head: u32,
-        _deadline_opt: Option<&TimeSpec>,
-    ) -> FutexWaitResult {
-        unimplemented!("wait_on_head is not implemented for RingEventSource")
-    }
-
-    fn notify_on_head(&self) {
-        unimplemented!("notify_on_head is not implemented for RingEventSource")
-    }
-}
+use crate::wake::{
+    PopOutcome, StepAction, WakeRingConsumer, WorkerWakeMachine, MAX_PIPE_DRAIN_READS,
+    MAX_SPIN_ATTEMPTS, PIPE_DRAIN_BUF_BYTES,
+};
+use crate::PhysAddr;
 
 #[derive(Clone)]
 struct PartitionTable {
@@ -926,9 +902,53 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
 
 const BATCH_LIMIT: usize = 128;
 
+struct RingPipeConsumer {
+    sq: BlockingConsumer<DiskOpSqe>,
+    pipe_fd: Fd,
+    drain_buf: [u8; PIPE_DRAIN_BUF_BYTES],
+}
+
+impl WakeRingConsumer<DiskOpSqe> for RingPipeConsumer {
+    fn try_pop_item(&mut self) -> PopOutcome<DiskOpSqe> {
+        match self.sq.try_pop() {
+            Ok(req) => PopOutcome::Item(req),
+            Err(RingPopError::Empty) => PopOutcome::Empty,
+            Err(RingPopError::Broken) => {
+                log::error!("Failed to pop Sqe with error: Broken");
+                PopOutcome::Broken
+            }
+        }
+    }
+
+    fn head_atomic(&self) -> &AtomicU32 {
+        &self.sq.inner.inner.header.head
+    }
+
+    fn cached_head_index(&self) -> u32 {
+        self.sq.inner.inner.cached_index
+    }
+
+    fn drain_wake_pipe(&mut self) {
+        for _ in 0..MAX_PIPE_DRAIN_READS {
+            match self.pipe_fd.read(&mut self.drain_buf) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(err) if err.errno() == EAGAIN || err.errno() == EWOULDBLOCK => return,
+                Err(err) => {
+                    log::error!("Failed to drain ring wake pipe: {:?}", err);
+                    return;
+                }
+            }
+        }
+        log::warn!(
+            "Ring wake pipe drain reached MAX_PIPE_DRAIN_READS ({MAX_PIPE_DRAIN_READS})"
+        );
+    }
+}
+
 async fn ring_worker_task<Hw: Hardware, D: Disk + Clone + 'static>(
     executor: Rc<LocalExecutor<Hw>>,
-    mut sq: BlockingConsumer<DiskOpSqe>,
+    sq: BlockingConsumer<DiskOpSqe>,
     cq: BlockingProducer<DiskOpCqe>,
     pipe_fd: Fd,
     fixed_ftbl: Rc<RwLock<Vec<RingResource<D>>>>,
@@ -937,93 +957,65 @@ async fn ring_worker_task<Hw: Hardware, D: Disk + Clone + 'static>(
 ) {
     let mut queue = Vec::<DiskOpSqe>::with_capacity(BATCH_LIMIT);
     let cq = Rc::new(Mutex::new(cq));
-    let ev_handle = pin!(executor.register_external_event(pipe_fd.raw(), EventFlags::READ));
-    let source = RingEventSource(Mutex::new(ev_handle));
+    let mut ev_handle = pin!(executor.register_external_event(pipe_fd.raw(), EventFlags::READ));
     let wq = WorkQueue::<Hw>::new();
-    const PIPE_DRAIN_BUF_BYTES: usize = 64;
-    const MAX_PIPE_DRAIN_READS: usize = 64;
-    let mut drain_buf = [0u8; PIPE_DRAIN_BUF_BYTES];
+    let mut machine = WorkerWakeMachine::new(
+        RingPipeConsumer {
+            sq,
+            pipe_fd,
+            drain_buf: [0u8; PIPE_DRAIN_BUF_BYTES],
+        },
+        MAX_SPIN_ATTEMPTS,
+    );
 
     loop {
-        let mut spun = false;
+        match machine.step(&mut queue, BATCH_LIMIT) {
+            StepAction::Dispatch => {
+                let fixed_ftbl = fixed_ftbl.read().unwrap();
+                for req in queue.drain(..) {
+                    let Some(resource) = fixed_ftbl.get(req.file_idx as usize) else {
+                        log::error!("invalid fixed file descriptor: {}", req.file_idx);
+                        cq.lock()
+                            .unwrap()
+                            .push(
+                                DiskOpCqe {
+                                    user_data: req.user_data,
+                                    count: 0,
+                                    status: EBADF as u16,
+                                    pad: 0,
+                                },
+                                None,
+                            )
+                            .unwrap();
+                        continue;
+                    };
 
-        for _ in 0..100 {
-            match sq.try_pop() {
-                Ok(req) => {
-                    queue.push(req);
-                    while queue.len() < BATCH_LIMIT {
-                        match sq.try_pop() {
-                            Ok(req) => queue.push(req),
-                            Err(_) => break,
-                        }
-                    }
-                    spun = true;
-                    break;
-                }
-                Err(redox_rings::raw::RingPopError::Empty) => {
-                    std::hint::spin_loop();
-                }
-                Err(e) => {
-                    log::error!("Failed to pop Sqe with error: {:?}", e);
-                    spun = true;
-                    break;
-                }
-            }
-        }
+                    let cq = Rc::clone(&cq);
+                    let mut worker = DiskWorker {
+                        cq,
+                        partition: resource.partition.clone(),
+                        disk: resource.disk.clone(),
+                        shm_base,
+                        pool_size,
+                    };
 
-        let fixed_ftbl = fixed_ftbl.read().unwrap();
-        for req in queue.drain(..) {
-            let Some(resource) = fixed_ftbl.get(req.file_idx as usize) else {
-                log::error!("invalid fixed file descriptor: {}", req.file_idx);
-                cq.lock()
-                    .unwrap()
-                    .push(
-                        DiskOpCqe {
-                            user_data: req.user_data,
-                            count: 0,
-                            status: EBADF as u16,
-                            pad: 0,
-                        },
-                        None,
-                    )
-                    .unwrap();
-                continue;
-            };
+                    let join_handle = executor.spawn(async move {
+                        worker.handle_request(req).await.unwrap();
+                    });
 
-            let cq = Rc::clone(&cq);
-            let mut worker = DiskWorker {
-                cq,
-                partition: resource.partition.clone(),
-                disk: resource.disk.clone(),
-                shm_base,
-                pool_size,
-            };
-
-            let join_handle = executor.spawn(async move {
-                worker.handle_request(req).await.unwrap();
-            });
-
-            wq.add(join_handle);
-        }
-        drop(fixed_ftbl);
-
-        if spun {
-            continue;
-        }
-
-        if let Ok(req) = sq.inner.inner.pop_async(&source, None).await {
-            for _ in 0..MAX_PIPE_DRAIN_READS {
-                match pipe_fd.read(&mut drain_buf) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(err) if err.errno() == EAGAIN || err.errno() == EWOULDBLOCK => break,
-                    Err(err) => {
-                        log::error!("Failed to drain ring wake pipe: {:?}", err);
-                        break;
-                    }
+                    wq.add(join_handle);
                 }
             }
-            queue.push(req);
+            StepAction::Spin => {
+                std::hint::spin_loop();
+            }
+            StepAction::Wait => {
+                let _ = ev_handle.as_mut().next().await;
+                machine.on_wake();
+            }
+            StepAction::Stop => {
+                break;
+            }
         }
     }
 }
