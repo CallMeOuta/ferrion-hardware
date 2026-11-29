@@ -5,11 +5,11 @@ use std::rc::Rc;
 use std::task::Waker;
 
 use drm_sys::{
-    DRM_EVENT_FLIP_COMPLETE, DRM_EVENT_VBLANK, DRM_MODE_PAGE_FLIP_ASYNC, DRM_MODE_PAGE_FLIP_EVENT,
-    drm_event, drm_event_vblank, drm_vblank_seq_type,
+    drm_event, drm_event_vblank, drm_vblank_seq_type, DRM_EVENT_FLIP_COMPLETE, DRM_EVENT_VBLANK,
+    DRM_MODE_PAGE_FLIP_ASYNC, DRM_MODE_PAGE_FLIP_EVENT,
 };
 use redox_ioctl::drm::{DrmModeCrtcPageFlipTarget, DrmWaitVblank};
-use syscall::{EBUSY, EINVAL, ENOMEM, Error, Result};
+use syscall::{Error, Result, EBUSY, EINVAL, ENOMEM};
 
 use crate::handle::{DrmEvent, DrmHandle};
 use crate::kms::objects::{KmsObjectId, KmsObjects};
@@ -19,7 +19,9 @@ unsafe impl DrmEvent for drm_event_vblank {}
 
 const _: () = assert!(size_of::<drm_event_vblank>() == 32);
 
-const DEFAULT_REFRESH_HZ: u64 = 60;
+const DEFAULT_PERIOD_NS: u64 = 16_666_667;
+const MIN_PERIOD_NS: u64 = 1_000;
+const MAX_PERIOD_NS: u64 = 999_999_999;
 const ALLOWED_FLIP_FLAGS: u32 = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC;
 const VBLANK_HIGH_CRTC_SHIFT: u32 = 1;
 const VBLANK_TYPES_MASK: u32 =
@@ -89,9 +91,9 @@ fn monotonic_now() -> (u32, u32, u64) {
 }
 
 impl CrtcFlipState {
-    fn sample(&mut self, refresh_hz: u64, advance: bool) -> (u32, u32, u32) {
+    fn sample(&mut self, period_ns: u64, advance: bool) -> (u32, u32, u32) {
+        assert!((MIN_PERIOD_NS..=MAX_PERIOD_NS).contains(&period_ns));
         let (sec, usec, total_ns) = monotonic_now();
-        let period_ns = 1_000_000_000 / refresh_hz.max(1);
         let clock_seq = (total_ns / period_ns) as u32;
         let seq = if advance {
             if clock_seq > self.last_sequence {
@@ -107,14 +109,31 @@ impl CrtcFlipState {
     }
 }
 
-fn crtc_refresh_hz<T: GraphicsAdapter>(objects: &KmsObjects<T>, crtc_id: KmsObjectId) -> u64 {
-    objects
+fn period_ns_from_mode(mode: drm_sys::drm_mode_modeinfo) -> Option<u64> {
+    let clock_khz = u128::from(mode.clock);
+    let htotal = u128::from(mode.htotal);
+    let vtotal = u128::from(mode.vtotal);
+    if clock_khz == 0 || htotal == 0 || vtotal == 0 {
+        return None;
+    }
+    let num = htotal.checked_mul(vtotal)?.checked_mul(1_000_000)?;
+    let period = (num + clock_khz / 2) / clock_khz;
+    let period_u64 = u64::try_from(period).ok()?;
+    if !(MIN_PERIOD_NS..=MAX_PERIOD_NS).contains(&period_u64) {
+        return None;
+    }
+    Some(period_u64)
+}
+
+fn crtc_period_ns<T: GraphicsAdapter>(objects: &KmsObjects<T>, crtc_id: KmsObjectId) -> u64 {
+    let period_ns = objects
         .get_crtc(crtc_id)
         .ok()
         .and_then(|crtc| crtc.state.lock().unwrap().mode)
-        .map(|mode| u64::from(mode.vrefresh))
-        .filter(|&hz| hz > 0)
-        .unwrap_or(DEFAULT_REFRESH_HZ)
+        .and_then(period_ns_from_mode)
+        .unwrap_or(DEFAULT_PERIOD_NS);
+    assert!((MIN_PERIOD_NS..=MAX_PERIOD_NS).contains(&period_ns));
+    period_ns
 }
 
 fn ensure_crtc_state(states: &mut Vec<CrtcFlipState>, crtc_index: usize) -> &mut CrtcFlipState {
@@ -203,7 +222,8 @@ pub(crate) fn wait_vblank<T: GraphicsAdapter>(
         return Err(Error::new(EINVAL));
     }
 
-    let high = (req_type & drm_vblank_seq_type::_DRM_VBLANK_HIGH_CRTC_MASK) >> VBLANK_HIGH_CRTC_SHIFT;
+    let high =
+        (req_type & drm_vblank_seq_type::_DRM_VBLANK_HIGH_CRTC_MASK) >> VBLANK_HIGH_CRTC_SHIFT;
     let crtc_index = if high != 0 {
         high as usize
     } else if (req_type & drm_vblank_seq_type::_DRM_VBLANK_SECONDARY) != 0 {
@@ -216,10 +236,10 @@ pub(crate) fn wait_vblank<T: GraphicsAdapter>(
         .get(crtc_index)
         .ok_or(Error::new(EINVAL))?;
 
-    let refresh_hz = crtc_refresh_hz(objects, crtc_id);
+    let period_ns = crtc_period_ns(objects, crtc_id);
     let crtc_state = ensure_crtc_state(crtc_flips, crtc_index);
     let advance = data.request_sequence() != 0;
-    let (seq, sec, usec) = crtc_state.sample(refresh_hz, advance);
+    let (seq, sec, usec) = crtc_state.sample(period_ns, advance);
 
     if (req_type & drm_vblank_seq_type::_DRM_VBLANK_EVENT) != 0 {
         if !handle.can_queue_event() {
@@ -258,9 +278,9 @@ pub(crate) fn collect_completed_flips<T: GraphicsAdapter>(inner: &mut GraphicsSc
                 continue;
             };
             let flip = handle.pending_flips.remove(idx);
-            let refresh_hz = crtc_refresh_hz(&scheme_data.objects, flip.crtc_id);
+            let period_ns = crtc_period_ns(&scheme_data.objects, flip.crtc_id);
             let crtc_state = ensure_crtc_state(&mut scheme_data.crtc_flips, flip.crtc_index);
-            let (seq, sec, usec) = crtc_state.sample(refresh_hz, true);
+            let (seq, sec, usec) = crtc_state.sample(period_ns, true);
             if flip.send_event && result.is_ok() && handle.can_queue_event() {
                 handle.push_event(drm_event_vblank {
                     base: drm_event {
