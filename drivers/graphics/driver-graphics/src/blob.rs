@@ -141,6 +141,7 @@ struct SlotEntry {
     mapped_pages: usize,
     writable: bool,
     closed: bool,
+    attached: bool,
 }
 
 #[derive(Debug, Default)]
@@ -245,6 +246,7 @@ impl RenderBlobs {
                 mapped_pages: 0,
                 writable: true,
                 closed: false,
+                attached: true,
             },
         );
         self.bo_to_slot.insert(slot, slot);
@@ -254,7 +256,13 @@ impl RenderBlobs {
         Ok(slot)
     }
 
-    pub(crate) fn import_blob(&mut self, blob: SharedBlob, writable: bool) -> Result<u32> {
+    pub(crate) fn import_blob(
+        &mut self,
+        device: &mut dyn RenderDevice,
+        context_id: Option<u32>,
+        blob: SharedBlob,
+        writable: bool,
+    ) -> Result<u32> {
         let res_id = blob.res_id();
         if let Some(&bo_handle) = self.res_to_bo.get(&res_id) {
             if let Some(&slot) = self.bo_to_slot.get(&bo_handle) {
@@ -268,6 +276,12 @@ impl RenderBlobs {
             }
         }
         let slot = self.allocate_slot()?;
+        let attached = if let Some(ctx_id) = context_id {
+            device.attach_resource(ctx_id, res_id)?;
+            true
+        } else {
+            false
+        };
         self.slots.insert(
             slot,
             SlotEntry {
@@ -275,11 +289,50 @@ impl RenderBlobs {
                 mapped_pages: 0,
                 writable,
                 closed: false,
+                attached,
             },
         );
+        assert!(self.slots.len() <= MAX_BLOBS_PER_HANDLE);
         self.bo_to_slot.insert(slot, slot);
         self.res_to_bo.insert(res_id, slot);
         Ok(slot)
+    }
+
+    pub(crate) fn attach_unattached(
+        &mut self,
+        device: &mut dyn RenderDevice,
+        context_id: u32,
+    ) -> Result<()> {
+        let pending: Vec<(u32, u32)> = self
+            .slots
+            .iter()
+            .filter_map(|(&slot, entry)| {
+                (!entry.closed && !entry.attached).then_some((slot, entry.blob.res_id()))
+            })
+            .collect();
+        assert!(pending.len() <= MAX_BLOBS_PER_HANDLE);
+        let mut attached_slots = Vec::with_capacity(pending.len());
+        for (slot, res_id) in pending {
+            if let Err(err) = device.attach_resource(context_id, res_id) {
+                for done_slot in attached_slots {
+                    if let Some(entry) = self.slots.get_mut(&done_slot) {
+                        entry.attached = false;
+                    }
+                }
+                return Err(err);
+            }
+            if let Some(entry) = self.slots.get_mut(&slot) {
+                entry.attached = true;
+            }
+            attached_slots.push(slot);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn attached_res_id(&self, bo_handle: u32) -> Option<u32> {
+        let &slot = self.bo_to_slot.get(&bo_handle)?;
+        let entry = self.slots.get(&slot)?;
+        (!entry.closed && entry.attached).then(|| entry.blob.res_id())
     }
 
     pub(crate) fn export_blob(&self, bo_handle: u32, want_writable: bool) -> Result<SharedBlob> {
@@ -343,6 +396,7 @@ impl RenderBlobs {
         if let Some(entry) = self.slots.get_mut(&slot) {
             self.res_to_bo.remove(&entry.blob.res_id());
             entry.closed = true;
+            entry.attached = false;
             if entry.mapped_pages == 0 {
                 remove_slot = true;
             }

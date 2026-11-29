@@ -62,6 +62,12 @@ pub trait RenderDevice: Debug {
     /// Destroys a context `create_context` made, which stops its work on the host.
     fn destroy_context(&mut self, context_id: u32);
 
+    fn attach_resource(&mut self, _context_id: u32, _res_id: u32) -> Result<()> {
+        Ok(())
+    }
+
+    fn detach_resource(&mut self, _context_id: u32, _res_id: u32) {}
+
     fn create_blob(&mut self, _params: BlobCreateParams<'_>) -> Result<SharedBlob> {
         Err(Error::new(ENOSYS))
     }
@@ -253,6 +259,7 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
     ) -> Result<usize> {
         let in_fence = match self.take_ready_wait(ctx.id)? {
             Some(crate::submit::PendingWait::Wait(_)) => return Ok(0),
+            Some(crate::submit::PendingWait::GemClose(_)) => None,
             Some(crate::submit::PendingWait::Execbuffer { in_fence, .. }) => in_fence,
             None => None,
         };
@@ -284,7 +291,13 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
                 }
                 _ => return Err(Error::new(EINVAL)),
             };
-            let bo_handle = self.blobs.import_blob(blob, writable)?;
+            let device = scheme_data
+                .adapter
+                .render_device()
+                .ok_or(Error::new(ENODEV))?;
+            let bo_handle = self
+                .blobs
+                .import_blob(device, self.context, blob, writable)?;
             self.known_resources.insert(bo_handle);
             return Ok(bo_handle as usize);
         }
@@ -293,7 +306,8 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
         }
         let in_fence = match self.take_ready_wait(ctx.id)? {
             Some(crate::submit::PendingWait::Execbuffer { in_fence, .. }) => in_fence,
-            Some(crate::submit::PendingWait::Wait(_)) => return Err(Error::new(EINVAL)),
+            Some(crate::submit::PendingWait::Wait(_))
+            | Some(crate::submit::PendingWait::GemClose(_)) => return Err(Error::new(EINVAL)),
             None => match handles {
                 [GraphicsResource::SyncFile(sync_file)] => Some(sync_file.fence().clone()),
                 _ => return Err(Error::new(EINVAL)),

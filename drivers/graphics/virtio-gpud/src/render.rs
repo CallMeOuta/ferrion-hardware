@@ -88,6 +88,15 @@ struct CtxCreate {
     debug_name: [u8; 64],
 }
 
+#[repr(C)]
+struct CtxResource {
+    header: ControlHeader,
+    resource_id: u32,
+    padding: u32,
+}
+
+const _: () = assert!(size_of::<CtxResource>() == 32);
+
 struct Capset {
     id: u32,
     /// The capset's bytes at each version from 0 on.
@@ -340,6 +349,61 @@ impl RenderDevice for VirtGpuRender {
             Ok(ty) if ty == CommandTy::RespOkNodata as u32 => {}
             Ok(ty) => log::warn!("virtio-gpu: context {context_id}: destroy answered {ty:#x}"),
             Err(error) => log::warn!("virtio-gpu: context {context_id}: destroy failed: {error:?}"),
+        }
+    }
+
+    fn attach_resource(&mut self, context_id: u32, res_id: u32) -> syscall::Result<()> {
+        assert!(res_id != 0);
+        self.submits.flush();
+        if !self.contexts.contains(&context_id) {
+            return Err(syscall::Error::new(EINVAL));
+        }
+        let command = CtxResource {
+            header: ControlHeader {
+                ctx_id: context_id,
+                ..ControlHeader::with_ty(CommandTy::CtxAttachResource)
+            },
+            resource_id: res_id,
+            padding: 0,
+        };
+        let ty = futures::executor::block_on(send(&self.control_queue, command)).map_err(errno)?;
+        if ty != CommandTy::RespOkNodata as u32 {
+            log::warn!(
+                "virtio-gpu: context {context_id}: attach resource {res_id} answered {ty:#x}"
+            );
+            return Err(syscall::Error::new(
+                if ty == CommandTy::RespErrOutOfMemory as u32 {
+                    ENOMEM
+                } else {
+                    EINVAL
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn detach_resource(&mut self, context_id: u32, res_id: u32) {
+        assert!(res_id != 0);
+        self.submits.flush();
+        if !self.contexts.contains(&context_id) {
+            return;
+        }
+        let command = CtxResource {
+            header: ControlHeader {
+                ctx_id: context_id,
+                ..ControlHeader::with_ty(CommandTy::CtxDetachResource)
+            },
+            resource_id: res_id,
+            padding: 0,
+        };
+        match futures::executor::block_on(send(&self.control_queue, command)) {
+            Ok(ty) if ty == CommandTy::RespOkNodata as u32 => {}
+            Ok(ty) => log::warn!(
+                "virtio-gpu: context {context_id}: detach resource {res_id} answered {ty:#x}"
+            ),
+            Err(error) => log::warn!(
+                "virtio-gpu: context {context_id}: detach resource {res_id} failed: {error:?}"
+            ),
         }
     }
 

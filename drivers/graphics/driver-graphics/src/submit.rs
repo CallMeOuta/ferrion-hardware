@@ -14,6 +14,7 @@ pub const MAX_PENDING_FENCES_PER_HANDLE: usize = 64;
 
 pub(crate) enum PendingWait {
     Wait(SyncFence),
+    GemClose(SyncFence),
     Execbuffer {
         fences: Vec<SyncFence>,
         in_fence: Option<SyncFence>,
@@ -23,7 +24,7 @@ pub(crate) enum PendingWait {
 impl PendingWait {
     pub(crate) fn is_ready(&self) -> bool {
         match self {
-            PendingWait::Wait(fence) => fence.is_signaled(),
+            PendingWait::Wait(fence) | PendingWait::GemClose(fence) => fence.is_signaled(),
             PendingWait::Execbuffer { fences, .. } => fences.iter().all(SyncFence::is_signaled),
         }
     }

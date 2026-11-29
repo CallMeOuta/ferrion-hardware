@@ -38,7 +38,29 @@ pub(crate) fn call_render_ioctl<T>(
         drm::VERSION => drm::DrmVersion::with(payload, |data| version(device, data)),
         drm::GET_CAP => drm::DrmGetCap::with(payload, |data| render_get_cap(data)),
         virtgpu::GEM_CLOSE => virtgpu::GemClose::with(payload, |data| {
+            if data.pad() != 0 {
+                return Err(Error::new(EINVAL));
+            }
             let bo_handle = data.handle();
+            if let (Some(ctx_id), Some(res_id)) =
+                (handle.context, handle.blobs.attached_res_id(bo_handle))
+            {
+                if let Some(fence) = handle
+                    .resource_fences
+                    .get(&bo_handle)
+                    .filter(|fence| !fence.is_signaled())
+                    .or_else(|| {
+                        handle
+                            .last_fence
+                            .as_ref()
+                            .filter(|fence| !fence.is_signaled())
+                    })
+                {
+                    *pending_wait = Some(crate::submit::PendingWait::GemClose(fence.clone()));
+                    return Ok(0);
+                }
+                device.detach_resource(ctx_id, res_id);
+            }
             handle.blobs.gem_close(data)?;
             handle.known_resources.remove(&bo_handle);
             handle.resource_fences.remove(&bo_handle);
@@ -215,7 +237,12 @@ fn context_init<T>(
             }
         })
         .collect();
-    handle.context = Some(device.create_context(capset_id.unwrap_or(0), &name)?);
+    let ctx_id = device.create_context(capset_id.unwrap_or(0), &name)?;
+    if let Err(err) = handle.blobs.attach_unattached(device, ctx_id) {
+        device.destroy_context(ctx_id);
+        return Err(err);
+    }
+    handle.context = Some(ctx_id);
     handle.num_rings = num_rings.unwrap_or(0) as u32;
     Ok(0)
 }
