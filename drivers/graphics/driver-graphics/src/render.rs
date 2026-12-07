@@ -24,6 +24,7 @@ use syscall::{EINVAL, ENODEV, ENOENT, ENOSYS, Error, EventFlags, MODE_CHR, MapFl
 
 use crate::blob::{BlobCreateParams, ExportCounter, RenderBlobs, SharedBlob};
 use crate::buffer::BlobBuffer;
+use crate::quota::QuotaBucket;
 use crate::syncobj::{FenceLeaf, SyncFence};
 use crate::{GraphicsAdapter, GraphicsResource, GraphicsSchemeData, ioctl};
 
@@ -35,6 +36,10 @@ pub trait RenderDevice: Debug {
     /// The name, description and version (major, minor, patch level) a render handle's version
     /// request answers. Mesa picks its driver by the name and the major version.
     fn driver_info(&self) -> (&'static [u8], &'static [u8], [i32; 3]);
+
+    fn host_visible_window_bytes(&self) -> u64 {
+        0
+    }
 
     fn features(&self) -> RenderFeatures;
 
@@ -96,7 +101,7 @@ impl<T: GraphicsAdapter> ResourceSync for RenderRoot<T> {
         path: &str,
         _flags: usize,
         _fcntl_flags: u32,
-        _ctx: &CallerCtx,
+        ctx: &CallerCtx,
     ) -> Result<ResourceOpenResult<Self::ResourceEnum>> {
         // The root is the device: each open of it is a new client, and nothing lies below it.
         if !path.trim_matches('/').is_empty() {
@@ -105,8 +110,14 @@ impl<T: GraphicsAdapter> ResourceSync for RenderRoot<T> {
         if scheme_data.adapter.render_device().is_none() {
             return Err(Error::new(ENODEV));
         }
+        let handle_bucket = scheme_data.quota.bucket_for(ctx.pid, ctx.uid);
+        scheme_data.quota.acquire_handle(handle_bucket)?;
         Ok(ResourceOpenResult::ThisScheme {
-            data: GraphicsResource::RenderHandle(RenderHandle::new()),
+            data: GraphicsResource::RenderHandle(RenderHandle::new(
+                handle_bucket,
+                ctx.pid,
+                ctx.uid,
+            )),
             flags: NewFdFlags::empty(),
         })
     }
@@ -128,6 +139,11 @@ pub(crate) struct RenderHandle<T> {
     pub(crate) syncobjs: crate::syncobj::SyncobjTable,
     pub(crate) sync_waits: HashMap<Id, crate::syncobj::PendingWait>,
     pub(crate) exports: ExportCounter,
+    pub(crate) handle_bucket: QuotaBucket,
+    pub(crate) context_bucket: Option<QuotaBucket>,
+    pub(crate) owner_uid: u32,
+    pub(crate) last_caller_pid: usize,
+    pub(crate) client_in_flight: Vec<Arc<FenceLeaf>>,
     _adapter: PhantomData<T>,
 }
 
@@ -142,7 +158,7 @@ impl<T> Debug for RenderHandle<T> {
 }
 
 impl<T> RenderHandle<T> {
-    fn new() -> Self {
+    fn new(handle_bucket: QuotaBucket, caller_pid: usize, caller_uid: u32) -> Self {
         Self {
             context: None,
             blobs: RenderBlobs::new(),
@@ -156,6 +172,11 @@ impl<T> RenderHandle<T> {
             syncobjs: crate::syncobj::SyncobjTable::default(),
             sync_waits: HashMap::new(),
             exports: ExportCounter::default(),
+            handle_bucket,
+            context_bucket: None,
+            owner_uid: caller_uid,
+            last_caller_pid: caller_pid,
+            client_in_flight: Vec::new(),
             _adapter: PhantomData,
         }
     }
@@ -184,13 +205,14 @@ impl<T: GraphicsAdapter> RenderHandle<T> {
     fn render_ioctl(
         &mut self,
         scheme_data: &mut GraphicsSchemeData<T>,
-        id: Id,
+        ctx: &CallerCtx,
         cmd: u64,
         payload: &mut [u8],
         in_fence: Option<SyncFence>,
     ) -> Result<usize> {
         let waker = &scheme_data.waker;
         let sync_timer = &scheme_data.sync_timer;
+        let quota = &mut scheme_data.quota;
         let device = scheme_data
             .adapter
             .render_device()
@@ -198,17 +220,18 @@ impl<T: GraphicsAdapter> RenderHandle<T> {
         let mut pending_wait = None;
         let res = ioctl::virtgpu::call_render_ioctl(
             device,
+            quota,
             self,
             waker,
             sync_timer,
-            id,
+            ctx,
             cmd,
             payload,
             in_fence,
             &mut pending_wait,
         );
         if let Some(wait) = pending_wait {
-            self.pending_waits.insert(id, wait);
+            self.pending_waits.insert(ctx.id, wait);
             Err(Error::new(syscall::EWOULDBLOCK))
         } else {
             res
@@ -246,6 +269,7 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
         metadata: &[u64],
         ctx: &CallerCtx,
     ) -> Result<usize> {
+        self.last_caller_pid = ctx.pid;
         let in_fence = match self.take_ready_wait(ctx.id)? {
             Some(crate::submit::PendingWait::Wait(_)) => return Ok(0),
             Some(crate::submit::PendingWait::GemClose(_)) => None,
@@ -255,7 +279,7 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
         if let Some(res) = crate::syncobj::poll_pending_wait(self, ctx.id, metadata[0], payload) {
             return res;
         }
-        self.render_ioctl(scheme_data, ctx.id, metadata[0], payload, in_fence)
+        self.render_ioctl(scheme_data, ctx, metadata[0], payload, in_fence)
     }
 
     fn call_with_handles(
@@ -266,6 +290,7 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
         metadata: &[u64],
         ctx: &CallerCtx,
     ) -> Result<usize> {
+        self.last_caller_pid = ctx.pid;
         if metadata[0] == redox_ioctl::drm::PRIME_FD_TO_HANDLE {
             virtgpu_decode::decode_prime_fd_to_handle(payload)?;
             let (blob, writable) = match handles {
@@ -296,7 +321,7 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
                 _ => return Err(Error::new(EINVAL)),
             },
         };
-        self.render_ioctl(scheme_data, ctx.id, metadata[0], payload, in_fence)
+        self.render_ioctl(scheme_data, ctx, metadata[0], payload, in_fence)
     }
 
     fn dup(
@@ -331,11 +356,15 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
         size: usize,
         flags: MapFlags,
     ) -> Result<usize> {
+        let bucket = scheme_data
+            .quota
+            .bucket_for(self.last_caller_pid, self.owner_uid);
+        let quota = &mut scheme_data.quota;
         let device = scheme_data
             .adapter
             .render_device()
             .ok_or(Error::new(ENODEV))?;
-        self.blobs.mmap_prep(device, offset, size, flags)
+        self.blobs.mmap_prep(device, quota, bucket, offset, size, flags)
     }
 
     fn munmap(
@@ -345,19 +374,26 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
         size: usize,
         _flags: MunmapFlags,
     ) -> Result<()> {
+        let quota = &mut scheme_data.quota;
         if let Some(device) = scheme_data.adapter.render_device() {
-            self.blobs.munmap(device, offset, size)?;
+            self.blobs.munmap(device, quota, offset, size)?;
         }
         Ok(())
     }
 
     fn on_close(mut self, scheme_data: &mut Self::SchemeData) {
+        let quota = &mut scheme_data.quota;
         if let Some(device) = scheme_data.adapter.render_device() {
             if let Some(context) = self.context {
                 device.destroy_context(context);
             }
-            self.blobs.destroy_all(device);
+            self.blobs.destroy_all(device, quota);
         }
+        if let Some(ctx_bucket) = self.context_bucket.take() {
+            quota.release_context(ctx_bucket);
+        }
+        quota.release_handle(self.handle_bucket);
+        quota.prune_submits();
     }
 }
 

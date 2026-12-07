@@ -43,6 +43,9 @@ unsafe impl DrmEvent for RedoxDrmEventConnectorHotplug {}
 #[derive(Debug)]
 pub(crate) struct DrmHandle<T: GraphicsAdapter> {
     pub(crate) vt: usize,
+    pub(crate) from_control: bool,
+    pub(crate) control_opener_pid: Option<usize>,
+    pub(crate) holder_pid: Option<usize>,
     pub(crate) client_name: [u8; DRM_CLIENT_NAME_MAX_LEN as usize],
     pub(crate) unique: Option<String>,
     pub(crate) supports_universal_planes: bool,
@@ -61,9 +64,12 @@ pub(crate) struct DrmHandle<T: GraphicsAdapter> {
 }
 
 impl<T: GraphicsAdapter> DrmHandle<T> {
-    pub(crate) fn new(vt: usize) -> Self {
+    pub(crate) fn new(vt: usize, from_control: bool, control_opener_pid: Option<usize>) -> Self {
         DrmHandle {
             vt,
+            from_control,
+            control_opener_pid,
+            holder_pid: None,
             client_name: [0; _],
             unique: None,
             supports_universal_planes: false,
@@ -195,6 +201,13 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
         metadata: &[u64],
         ctx: &CallerCtx,
     ) -> Result<usize> {
+        if self.from_control
+            && self.holder_pid.is_none()
+            && self.control_opener_pid != Some(ctx.pid)
+        {
+            scheme_data.quota.latch_control_holder(ctx.pid)?;
+            self.holder_pid = Some(ctx.pid);
+        }
         if let Some(frame) = self.pending_frames.get(&ctx.id) {
             let Some(result) = frame.take() else {
                 return Err(Error::new(syscall::EWOULDBLOCK));
@@ -273,6 +286,9 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
     }
 
     fn on_close(self, scheme_data: &mut Self::SchemeData) {
+        if self.from_control {
+            scheme_data.quota.release_control_handle(self.holder_pid);
+        }
         for &fb_id in self.fbs.keys() {
             disable_planes_with_fb(
                 &mut scheme_data.adapter,

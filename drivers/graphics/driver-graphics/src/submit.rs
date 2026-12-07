@@ -6,8 +6,9 @@ use scheme_utils::ResourceOpenResult;
 use syscall::schemev2::NewFdFlags;
 use syscall::{EBUSY, EINVAL, ENOENT, ENOMEM, Error, Result};
 
+use crate::quota::{GpuQuota, MAX_PENDING_EXECBUF_WAITS_PER_HANDLE, QuotaBucket};
 use crate::render::{RenderDevice, RenderHandle};
-use crate::syncobj::{SyncFence, SyncFile, Syncobj};
+use crate::syncobj::{FenceLeaf, SyncFence, SyncFile, Syncobj};
 use crate::{GraphicsAdapter, GraphicsResource};
 
 pub const MAX_PENDING_FENCES_PER_HANDLE: usize = 64;
@@ -18,6 +19,7 @@ pub(crate) enum PendingWait {
     Execbuffer {
         fences: Vec<SyncFence>,
         in_fence: Option<SyncFence>,
+        quota_wait: Vec<Arc<FenceLeaf>>,
     },
 }
 
@@ -25,7 +27,14 @@ impl PendingWait {
     pub(crate) fn is_ready(&self) -> bool {
         match self {
             PendingWait::Wait(fence) | PendingWait::GemClose(fence) => fence.is_signaled(),
-            PendingWait::Execbuffer { fences, .. } => fences.iter().all(SyncFence::is_signaled),
+            PendingWait::Execbuffer {
+                fences,
+                quota_wait,
+                ..
+            } => {
+                fences.iter().all(SyncFence::is_signaled)
+                    && (quota_wait.is_empty() || quota_wait.iter().any(|f| f.is_signaled()))
+            }
         }
     }
 }
@@ -42,6 +51,8 @@ struct OutSyncobj {
 
 pub(crate) fn execbuffer<T>(
     device: &mut dyn RenderDevice,
+    quota: &mut GpuQuota,
+    bucket: QuotaBucket,
     handle: &mut RenderHandle<T>,
     mut data: virtgpu::VirtgpuExecbuffer<'_>,
     in_fence: Option<SyncFence>,
@@ -90,14 +101,33 @@ pub(crate) fn execbuffer<T>(
     }
     waits.extend(in_fence.iter().cloned());
     if !waits.iter().all(SyncFence::is_signaled) {
+        if handle.pending_waits.len() >= MAX_PENDING_EXECBUF_WAITS_PER_HANDLE {
+            return Err(Error::new(ENOMEM));
+        }
         *pending_wait = Some(PendingWait::Execbuffer {
             fences: waits,
             in_fence,
+            quota_wait: Vec::new(),
         });
         return Ok(0);
     }
 
-    let fence = SyncFence::from_leaf(device.submit_3d(ctx_id, ring_idx, data.command())?);
+    let quota_wait = quota.submit_blocking_fences(bucket, &mut handle.client_in_flight);
+    if !quota_wait.is_empty() {
+        if handle.pending_waits.len() >= MAX_PENDING_EXECBUF_WAITS_PER_HANDLE {
+            return Err(Error::new(ENOMEM));
+        }
+        *pending_wait = Some(PendingWait::Execbuffer {
+            fences: Vec::new(),
+            in_fence,
+            quota_wait,
+        });
+        return Ok(0);
+    }
+
+    let leaf = device.submit_3d(ctx_id, ring_idx, data.command())?;
+    quota.record_submit(bucket, &mut handle.client_in_flight, leaf.clone());
+    let fence = SyncFence::from_leaf(leaf);
     for in_obj in in_objs.iter().filter(|in_obj| in_obj.reset) {
         in_obj.syncobj.reset();
     }

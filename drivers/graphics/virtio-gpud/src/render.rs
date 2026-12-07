@@ -282,6 +282,10 @@ impl RenderDevice for VirtGpuRender {
         (b"virtio_gpu", b"virtio GPU", [0, 1, 0])
     }
 
+    fn host_visible_window_bytes(&self) -> u64 {
+        self.blobs.window_bytes()
+    }
+
     fn features(&self) -> RenderFeatures {
         RenderFeatures {
             three_d: self.features.virgl,

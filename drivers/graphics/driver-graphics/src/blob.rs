@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use redox_ioctl::virtgpu;
 use syscall::{EACCES, EINVAL, ENOENT, ENOMEM, Error, MapFlags, PAGE_SIZE, Result};
 
+use crate::quota::{BlobQuotaGuard, GpuQuota, QuotaBucket};
 use crate::render::RenderDevice;
 
 pub use virtgpu_decode::{
@@ -37,6 +38,7 @@ pub struct BlobInfo {
 struct SharedBlobInner {
     info: BlobInfo,
     release: Mutex<Option<Sender<u32>>>,
+    quota: Mutex<Option<BlobQuotaGuard>>,
 }
 
 impl Drop for SharedBlobInner {
@@ -45,6 +47,9 @@ impl Drop for SharedBlobInner {
             if let Some(tx) = slot.take() {
                 let _ = tx.send(self.info.res_id);
             }
+        }
+        if let Ok(slot) = self.quota.get_mut() {
+            drop(slot.take());
         }
     }
 }
@@ -62,8 +67,15 @@ impl SharedBlob {
             inner: Arc::new(SharedBlobInner {
                 info,
                 release: Mutex::new(Some(release_tx)),
+                quota: Mutex::new(None),
             }),
         }
+    }
+
+    pub(crate) fn attach_quota(&self, guard: BlobQuotaGuard) {
+        let mut slot = self.inner.quota.lock().unwrap();
+        assert!(slot.is_none());
+        *slot = Some(guard);
     }
 
     pub fn info(&self) -> BlobInfo {
@@ -129,6 +141,8 @@ impl Drop for ExportGuard {
 struct SlotEntry {
     blob: SharedBlob,
     mapped_pages: usize,
+    mapped_bucket: Option<QuotaBucket>,
+    handle_client_blob_bytes: u64,
     writable: bool,
     closed: bool,
     attached: bool,
@@ -140,6 +154,8 @@ pub(crate) struct RenderBlobs {
     res_to_bo: HashMap<u32, u32>,
     slots: HashMap<u32, SlotEntry>,
     next_slot: u32,
+    handle_client_blob_bytes: u64,
+    handle_client_mapped_bytes: u64,
 }
 
 impl RenderBlobs {
@@ -149,6 +165,8 @@ impl RenderBlobs {
             res_to_bo: HashMap::new(),
             slots: HashMap::new(),
             next_slot: 1,
+            handle_client_blob_bytes: 0,
+            handle_client_mapped_bytes: 0,
         }
     }
 
@@ -169,6 +187,8 @@ impl RenderBlobs {
     pub(crate) fn create_blob(
         &mut self,
         device: &mut dyn RenderDevice,
+        quota: &GpuQuota,
+        bucket: QuotaBucket,
         context_id: Option<u32>,
         mut data: virtgpu::VirtgpuResourceCreateBlob<'_>,
     ) -> Result<u32> {
@@ -182,6 +202,7 @@ impl RenderBlobs {
         let cmd = data.cmd();
 
         let slot = self.allocate_slot()?;
+        let guard = quota.acquire_blob(bucket, self.handle_client_blob_bytes, decoded.aligned_size)?;
         let blob = device.create_blob(BlobCreateParams {
             context_id,
             blob_mem: decoded.blob_mem,
@@ -191,12 +212,24 @@ impl RenderBlobs {
             blob_hints: decoded.blob_hints,
             cmd,
         })?;
+        blob.attach_quota(guard);
         let res_id = blob.res_id();
+        let handle_charge = if matches!(bucket, QuotaBucket::Client(_)) {
+            self.handle_client_blob_bytes = self
+                .handle_client_blob_bytes
+                .checked_add(decoded.aligned_size)
+                .unwrap();
+            decoded.aligned_size
+        } else {
+            0
+        };
         self.slots.insert(
             slot,
             SlotEntry {
                 blob,
                 mapped_pages: 0,
+                mapped_bucket: None,
+                handle_client_blob_bytes: handle_charge,
                 writable: true,
                 closed: false,
                 attached: true,
@@ -240,6 +273,8 @@ impl RenderBlobs {
             SlotEntry {
                 blob,
                 mapped_pages: 0,
+                mapped_bucket: None,
+                handle_client_blob_bytes: 0,
                 writable,
                 closed: false,
                 attached,
@@ -355,7 +390,10 @@ impl RenderBlobs {
             }
         }
         if remove_slot {
-            self.slots.remove(&slot);
+            if let Some(entry) = self.slots.remove(&slot) {
+                assert!(self.handle_client_blob_bytes >= entry.handle_client_blob_bytes);
+                self.handle_client_blob_bytes -= entry.handle_client_blob_bytes;
+            }
         }
         Ok(0)
     }
@@ -363,6 +401,8 @@ impl RenderBlobs {
     pub(crate) fn mmap_prep(
         &mut self,
         device: &mut dyn RenderDevice,
+        quota: &mut GpuQuota,
+        bucket: QuotaBucket,
         offset: u64,
         size: usize,
         flags: MapFlags,
@@ -372,7 +412,7 @@ impl RenderBlobs {
         let in_blob = decoded.in_blob;
         let end = decoded.end;
         let pages = decoded.pages;
-        let (res_id, blob_size, mappable, writable) = {
+        let (res_id, blob_size, mappable, writable, already_mapped) = {
             let entry = self.slots.get(&slot).ok_or(Error::new(ENOENT))?;
             if entry.closed {
                 return Err(Error::new(ENOENT));
@@ -383,6 +423,7 @@ impl RenderBlobs {
                 info.size,
                 info.blob_flags & virtgpu::VIRTGPU_BLOB_FLAG_USE_MAPPABLE != 0,
                 entry.writable,
+                entry.mapped_pages > 0,
             )
         };
         if !writable && flags.contains(MapFlags::PROT_WRITE) {
@@ -391,11 +432,42 @@ impl RenderBlobs {
         if !mappable || end > blob_size {
             return Err(Error::new(EINVAL));
         }
-        let base = device.map_blob(res_id, pages)?;
-        let addr = base
-            .checked_add(usize::try_from(in_blob).map_err(|_| Error::new(EINVAL))?)
-            .ok_or(Error::new(EINVAL))?;
+        if !already_mapped {
+            quota.acquire_mapped(bucket, self.handle_client_mapped_bytes, blob_size)?;
+        }
+        let base = match device.map_blob(res_id, pages) {
+            Ok(base) => base,
+            Err(err) => {
+                if !already_mapped {
+                    quota.release_mapped(bucket, blob_size);
+                }
+                return Err(err);
+            }
+        };
+        let addr = match usize::try_from(in_blob)
+            .ok()
+            .and_then(|off| base.checked_add(off))
+        {
+            Some(addr) => addr,
+            None => {
+                device.unmap_blob(res_id, pages);
+                if !already_mapped {
+                    quota.release_mapped(bucket, blob_size);
+                }
+                return Err(Error::new(EINVAL));
+            }
+        };
         if let Some(entry) = self.slots.get_mut(&slot) {
+            if !already_mapped {
+                assert!(entry.mapped_bucket.is_none());
+                entry.mapped_bucket = Some(bucket);
+                if matches!(bucket, QuotaBucket::Client(_)) {
+                    self.handle_client_mapped_bytes = self
+                        .handle_client_mapped_bytes
+                        .checked_add(blob_size)
+                        .unwrap();
+                }
+            }
             entry.mapped_pages = entry.mapped_pages.saturating_add(pages);
         }
         Ok(addr)
@@ -404,6 +476,7 @@ impl RenderBlobs {
     pub(crate) fn munmap(
         &mut self,
         device: &mut dyn RenderDevice,
+        quota: &mut GpuQuota,
         offset: u64,
         size: usize,
     ) -> Result<()> {
@@ -413,6 +486,7 @@ impl RenderBlobs {
         let slot = (offset >> BLOB_OFFSET_SHIFT) as u32;
         let req_pages = size.div_ceil(PAGE_SIZE);
         let mut unmap_info = None;
+        let mut release_mapped: Option<(QuotaBucket, u64)> = None;
         let mut remove_slot = false;
         if let Some(entry) = self.slots.get_mut(&slot) {
             let actual_pages = req_pages.min(entry.mapped_pages);
@@ -420,26 +494,54 @@ impl RenderBlobs {
             if actual_pages > 0 {
                 unmap_info = Some((entry.blob.res_id(), actual_pages));
             }
-            if entry.mapped_pages == 0 && entry.closed {
-                remove_slot = true;
+            if entry.mapped_pages == 0 {
+                if let Some(bucket) = entry.mapped_bucket.take() {
+                    let blob_size = entry.blob.info().size;
+                    if matches!(bucket, QuotaBucket::Client(_)) {
+                        assert!(self.handle_client_mapped_bytes >= blob_size);
+                        self.handle_client_mapped_bytes -= blob_size;
+                    }
+                    release_mapped = Some((bucket, blob_size));
+                }
+                if entry.closed {
+                    remove_slot = true;
+                }
             }
         }
         if let Some((res_id, pages)) = unmap_info {
             device.unmap_blob(res_id, pages);
         }
+        if let Some((bucket, blob_size)) = release_mapped {
+            quota.release_mapped(bucket, blob_size);
+        }
         if remove_slot {
-            self.slots.remove(&slot);
+            if let Some(entry) = self.slots.remove(&slot) {
+                assert!(self.handle_client_blob_bytes >= entry.handle_client_blob_bytes);
+                self.handle_client_blob_bytes -= entry.handle_client_blob_bytes;
+            }
         }
         Ok(())
     }
 
-    pub(crate) fn destroy_all(&mut self, device: &mut dyn RenderDevice) {
+    pub(crate) fn destroy_all(&mut self, device: &mut dyn RenderDevice, quota: &mut GpuQuota) {
         self.bo_to_slot.clear();
         self.res_to_bo.clear();
-        for (_, entry) in self.slots.drain() {
+        for (_, mut entry) in self.slots.drain() {
+            assert!(self.handle_client_blob_bytes >= entry.handle_client_blob_bytes);
+            self.handle_client_blob_bytes -= entry.handle_client_blob_bytes;
             if entry.mapped_pages > 0 {
                 device.unmap_blob(entry.blob.res_id(), entry.mapped_pages);
             }
+            if let Some(bucket) = entry.mapped_bucket.take() {
+                let blob_size = entry.blob.info().size;
+                if matches!(bucket, QuotaBucket::Client(_)) {
+                    assert!(self.handle_client_mapped_bytes >= blob_size);
+                    self.handle_client_mapped_bytes -= blob_size;
+                }
+                quota.release_mapped(bucket, blob_size);
+            }
         }
+        assert_eq!(self.handle_client_blob_bytes, 0);
+        assert_eq!(self.handle_client_mapped_bytes, 0);
     }
 }

@@ -9,18 +9,20 @@ use std::slice;
 use std::task::Waker;
 
 use redox_ioctl::{drm, sync, virtgpu};
-use redox_scheme::Id;
+use redox_scheme::CallerCtx;
 use syscall::Result;
 
+use crate::quota::GpuQuota;
 use crate::render::{RenderDevice, RenderHandle};
 use crate::syncobj::WaitTimer;
 
 pub(crate) fn call_render_ioctl<T>(
     device: &mut dyn RenderDevice,
+    quota: &mut GpuQuota,
     handle: &mut RenderHandle<T>,
     waker: &Waker,
     sync_timer: &WaitTimer,
-    req_id: Id,
+    ctx: &CallerCtx,
     cmd: u64,
     payload: &mut [u8],
     in_fence: Option<crate::syncobj::SyncFence>,
@@ -57,7 +59,8 @@ pub(crate) fn call_render_ioctl<T>(
         }),
         virtgpu::MAP => virtgpu::VirtgpuMap::with(payload, |data| handle.blobs.map_ioctl(data)),
         virtgpu::EXECBUFFER => virtgpu::VirtgpuExecbuffer::with(payload, |data| {
-            crate::submit::execbuffer(device, handle, data, in_fence, pending_wait)
+            let bucket = quota.bucket_for(ctx.pid, handle.owner_uid);
+            crate::submit::execbuffer(device, quota, bucket, handle, data, in_fence, pending_wait)
         }),
         virtgpu::GETPARAM => virtgpu::VirtgpuGetparam::with(payload, |mut data| {
             let value = virtgpu_decode::decode_getparam(
@@ -82,17 +85,22 @@ pub(crate) fn call_render_ioctl<T>(
             )
         }),
         virtgpu::RESOURCE_CREATE_BLOB => virtgpu::VirtgpuResourceCreateBlob::with(payload, |data| {
-            let bo_handle = handle.blobs.create_blob(device, handle.context, data)?;
+            let bucket = quota.bucket_for(ctx.pid, handle.owner_uid);
+            let bo_handle =
+                handle
+                    .blobs
+                    .create_blob(device, quota, bucket, handle.context, data)?;
             handle.known_resources.insert(bo_handle);
             Ok(0)
         }),
-        virtgpu::CONTEXT_INIT => {
-            virtgpu::VirtgpuContextInit::with(payload, |data| context_init(device, handle, data))
-        }
+        virtgpu::CONTEXT_INIT => virtgpu::VirtgpuContextInit::with(payload, |data| {
+            let bucket = quota.bucket_for(ctx.pid, handle.owner_uid);
+            context_init(device, quota, bucket, handle, data)
+        }),
         sync::SYNCOBJ_CREATE..=sync::SYNCOBJ_SIGNAL
         | sync::SYNCOBJ_TIMELINE_WAIT..=sync::SYNCOBJ_TIMELINE_SIGNAL
         | sync::SYNCOBJ_EVENTFD => {
-            crate::syncobj::call_syncobj_ioctl(handle, waker, sync_timer, req_id, cmd, payload)
+            crate::syncobj::call_syncobj_ioctl(handle, waker, sync_timer, ctx.id, cmd, payload)
         }
         _ => Err(virtgpu_decode::unknown_render_cmd_error(cmd)),
     }
@@ -116,6 +124,8 @@ fn version(device: &dyn RenderDevice, mut data: drm::DrmVersion<'_>) -> Result<u
 
 fn context_init<T>(
     device: &mut dyn RenderDevice,
+    quota: &mut GpuQuota,
+    bucket: crate::quota::QuotaBucket,
     handle: &mut RenderHandle<T>,
     data: virtgpu::VirtgpuContextInit<'_>,
 ) -> Result<usize> {
@@ -125,12 +135,21 @@ fn context_init<T>(
         handle.context.is_some(),
         data,
     )?;
-    let ctx_id = device.create_context(decoded.capset_id, &decoded.name)?;
+    quota.acquire_context(bucket)?;
+    let ctx_id = match device.create_context(decoded.capset_id, &decoded.name) {
+        Ok(id) => id,
+        Err(err) => {
+            quota.release_context(bucket);
+            return Err(err);
+        }
+    };
     if let Err(err) = handle.blobs.attach_unattached(device, ctx_id) {
         device.destroy_context(ctx_id);
+        quota.release_context(bucket);
         return Err(err);
     }
     handle.context = Some(ctx_id);
+    handle.context_bucket = Some(bucket);
     handle.num_rings = decoded.num_rings;
     Ok(0)
 }

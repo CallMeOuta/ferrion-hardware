@@ -38,6 +38,7 @@ pub mod flip;
 mod handle;
 mod ioctl;
 pub mod kms;
+pub mod quota;
 mod render;
 mod submit;
 mod syncobj;
@@ -272,6 +273,10 @@ impl<T: GraphicsAdapter> GraphicsScheme<T> {
             syncobj::WaitTimer::disabled()
         };
 
+        let window_total = adapter
+            .render_device()
+            .map(|r| r.host_visible_window_bytes())
+            .unwrap_or(0);
         let mut inner = GraphicsSchemeImpl::new(
             scheme_name.clone(),
             GraphicsSchemeData {
@@ -283,6 +288,7 @@ impl<T: GraphicsAdapter> GraphicsScheme<T> {
                 active_vt: 0,
                 vts: HashMap::new(),
                 crtc_flips: Vec::new(),
+                quota: quota::GpuQuota::new(window_total),
             },
             GraphicsResource::SchemeRoot(SchemeRoot::<T>(PhantomData)),
         );
@@ -465,6 +471,7 @@ struct GraphicsSchemeData<T: GraphicsAdapter> {
     active_vt: usize,
     vts: HashMap<usize, VtState<T>>,
     crtc_flips: Vec<flip::CrtcFlipState>,
+    quota: quota::GpuQuota,
 }
 
 struct VtState<T: GraphicsAdapter> {
@@ -581,7 +588,7 @@ impl<T: GraphicsAdapter> ResourceSync for SchemeRoot<T> {
         // Ensure the VT exists such that the rest of the methods can freely access it.
         GraphicsSchemeData::get_or_create_vt(&scheme_data.objects, &mut scheme_data.vts, vt);
 
-        let handle = GraphicsResource::DrmHandle(DrmHandle::new(vt));
+        let handle = GraphicsResource::DrmHandle(DrmHandle::new(vt, false, None));
 
         Ok(ResourceOpenResult::ThisScheme {
             data: handle,
@@ -606,11 +613,21 @@ impl<T: GraphicsAdapter> ResourceSync for Control<T> {
         &mut self,
         scheme_data: &mut Self::SchemeData,
         path: &str,
-        flags: usize,
-        fcntl_flags: u32,
+        _flags: usize,
+        _fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<ResourceOpenResult<Self::ResourceEnum>> {
-        SchemeRoot::<T>(PhantomData).openat(scheme_data, path, flags, fcntl_flags, ctx)
+        if path.is_empty() {
+            return Err(Error::new(EINVAL));
+        }
+        let vt = path.parse::<usize>().map_err(|_| Error::new(EINVAL))?;
+        scheme_data.quota.acquire_control_handle()?;
+        GraphicsSchemeData::get_or_create_vt(&scheme_data.objects, &mut scheme_data.vts, vt);
+        let handle = GraphicsResource::DrmHandle(DrmHandle::new(vt, true, Some(ctx.pid)));
+        Ok(ResourceOpenResult::ThisScheme {
+            data: handle,
+            flags: NewFdFlags::empty(),
+        })
     }
 
     fn call(

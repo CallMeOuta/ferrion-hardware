@@ -280,6 +280,10 @@ impl VirtGpuBlobs {
         self.window.is_some()
     }
 
+    pub fn window_bytes(&self) -> u64 {
+        self.window.as_ref().map(|w| w.region.length).unwrap_or(0)
+    }
+
     pub async fn release_dropped_async(&mut self, queue: &Queue) {
         while let Ok(res_id) = self.release_rx.try_recv() {
             self.destroy_blob_async(queue, res_id).await;
