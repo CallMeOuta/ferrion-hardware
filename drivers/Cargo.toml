@@ -18,6 +18,7 @@ members = [
     "graphics/drawbench",
     "graphics/fbbootlogd",
     "graphics/driver-graphics",
+    "graphics/virtgpu-decode",
     "graphics/fbcond",
     "graphics/ihdgd",
     "graphics/vesad",

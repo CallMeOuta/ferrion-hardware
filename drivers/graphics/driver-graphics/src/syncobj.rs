@@ -10,14 +10,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use redox_ioctl::sync::{
-    self, DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
-    DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE, DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
-    DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
-    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
-    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
-    DrmSyncobjArray, DrmSyncobjCreate, DrmSyncobjDestroy, DrmSyncobjEventfd, DrmSyncobjHandle,
-    DrmSyncobjQuery, DrmSyncobjTimelineSignal, DrmSyncobjTimelineWait, DrmSyncobjTransfer,
-    DrmSyncobjWait, SYNC_MAX_FENCES, SYNCOBJ_MAX_HANDLES, SyncFileInfo, SyncSetDeadline,
+    self, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, DrmSyncobjArray, DrmSyncobjCreate, DrmSyncobjDestroy,
+    DrmSyncobjEventfd, DrmSyncobjHandle, DrmSyncobjQuery, DrmSyncobjTimelineSignal,
+    DrmSyncobjTimelineWait, DrmSyncobjTransfer, DrmSyncobjWait, SyncFileInfo, SyncSetDeadline,
 };
 use redox_scheme::{CallerCtx, Id};
 use scheme_utils::{ResourceOpenResult, ResourceSync};
@@ -678,26 +674,19 @@ pub(crate) fn call_syncobj_ioctl<T>(
 ) -> Result<usize> {
     match cmd {
         sync::SYNCOBJ_CREATE => DrmSyncobjCreate::with(payload, |mut data| {
-            let flags = data.flags();
-            if flags & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
-                return Err(Error::new(EINVAL));
-            }
-            let obj = Syncobj::new(flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0, waker.clone());
+            let signaled = virtgpu_decode::validate_syncobj_create(&data)?;
+            let obj = Syncobj::new(signaled, waker.clone());
             let id = handle.syncobjs.insert(obj)?;
             data.set_handle(id);
             Ok(0)
         }),
         sync::SYNCOBJ_DESTROY => DrmSyncobjDestroy::with(payload, |data| {
-            if data.pad() != 0 {
-                return Err(Error::new(EINVAL));
-            }
-            handle.syncobjs.remove(data.handle())?;
+            let id = virtgpu_decode::validate_syncobj_destroy(&data)?;
+            handle.syncobjs.remove(id)?;
             Ok(0)
         }),
         sync::SYNCOBJ_RESET => DrmSyncobjArray::with(payload, |data| {
-            if data.pad() != 0 || data.count_handles() > SYNCOBJ_MAX_HANDLES {
-                return Err(Error::new(EINVAL));
-            }
+            virtgpu_decode::validate_syncobj_array(&data)?;
             let objs: Vec<Arc<Syncobj>> = data
                 .handles()
                 .iter()
@@ -709,9 +698,7 @@ pub(crate) fn call_syncobj_ioctl<T>(
             Ok(0)
         }),
         sync::SYNCOBJ_SIGNAL => DrmSyncobjArray::with(payload, |data| {
-            if data.pad() != 0 || data.count_handles() > SYNCOBJ_MAX_HANDLES {
-                return Err(Error::new(EINVAL));
-            }
+            virtgpu_decode::validate_syncobj_array(&data)?;
             let objs: Vec<Arc<Syncobj>> = data
                 .handles()
                 .iter()
@@ -723,13 +710,7 @@ pub(crate) fn call_syncobj_ioctl<T>(
             Ok(0)
         }),
         sync::SYNCOBJ_QUERY => DrmSyncobjQuery::with(payload, |mut data| {
-            let flags = data.flags();
-            if flags & !DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED != 0
-                || data.count_handles() > SYNCOBJ_MAX_HANDLES
-            {
-                return Err(Error::new(EINVAL));
-            }
-            let last_submitted = flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED != 0;
+            let last_submitted = virtgpu_decode::validate_syncobj_query(&data)?;
             let objs: Vec<Arc<Syncobj>> = data
                 .handles()
                 .iter()
@@ -742,9 +723,7 @@ pub(crate) fn call_syncobj_ioctl<T>(
             Ok(0)
         }),
         sync::SYNCOBJ_TIMELINE_SIGNAL => DrmSyncobjTimelineSignal::with(payload, |data| {
-            if data.flags() != 0 || data.count_handles() > SYNCOBJ_MAX_HANDLES {
-                return Err(Error::new(EINVAL));
-            }
+            virtgpu_decode::validate_syncobj_timeline_signal(&data)?;
             let objs: Vec<Arc<Syncobj>> = data
                 .handles()
                 .iter()
@@ -756,28 +735,15 @@ pub(crate) fn call_syncobj_ioctl<T>(
             Ok(0)
         }),
         sync::SYNCOBJ_TRANSFER => DrmSyncobjTransfer::with(payload, |data| {
-            let allowed = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT
-                | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
-            if data.pad() != 0 || data.flags() & !allowed != 0 {
-                return Err(Error::new(EINVAL));
-            }
-            let src = handle.syncobjs.get(data.src_handle())?;
-            let dst = handle.syncobjs.get(data.dst_handle())?;
-            let fence = src.find_transfer_fence(data.src_point())?;
-            dst.attach_fence(data.dst_point(), fence)?;
+            let decoded = virtgpu_decode::validate_syncobj_transfer(&data)?;
+            let src = handle.syncobjs.get(decoded.src_handle)?;
+            let dst = handle.syncobjs.get(decoded.dst_handle)?;
+            let fence = src.find_transfer_fence(decoded.src_point)?;
+            dst.attach_fence(decoded.dst_point, fence)?;
             Ok(0)
         }),
         sync::SYNCOBJ_WAIT => DrmSyncobjWait::with(payload, |mut data| {
-            let allowed = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL
-                | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT
-                | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
-                | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
-            if data.pad() != 0
-                || data.flags() & !allowed != 0
-                || data.count_handles() > SYNCOBJ_MAX_HANDLES
-            {
-                return Err(Error::new(EINVAL));
-            }
+            virtgpu_decode::validate_syncobj_wait(&data)?;
             if data.count_handles() == 0 {
                 return Ok(0);
             }
@@ -795,16 +761,7 @@ pub(crate) fn call_syncobj_ioctl<T>(
             }
         }),
         sync::SYNCOBJ_TIMELINE_WAIT => DrmSyncobjTimelineWait::with(payload, |mut data| {
-            let allowed = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL
-                | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT
-                | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
-                | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
-            if data.pad() != 0
-                || data.flags() & !allowed != 0
-                || data.count_handles() > SYNCOBJ_MAX_HANDLES
-            {
-                return Err(Error::new(EINVAL));
-            }
+            virtgpu_decode::validate_syncobj_timeline_wait(&data)?;
             if data.count_handles() == 0 {
                 return Ok(0);
             }
@@ -823,11 +780,8 @@ pub(crate) fn call_syncobj_ioctl<T>(
             }
         }),
         sync::SYNCOBJ_EVENTFD => DrmSyncobjEventfd::with(payload, |data| {
-            let allowed = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
-            if data.pad() != 0 || data.flags() & !allowed != 0 {
-                return Err(Error::new(EINVAL));
-            }
-            let _ = handle.syncobjs.get(data.handle())?;
+            let id = virtgpu_decode::validate_syncobj_eventfd(&data)?;
+            let _ = handle.syncobjs.get(id)?;
             Err(Error::new(EOPNOTSUPP))
         }),
         _ => Err(Error::new(EINVAL)),
@@ -899,25 +853,10 @@ pub(crate) fn render_handle_dup<T: GraphicsAdapter>(
     handle: &mut RenderHandle<T>,
     buf: &[u8],
 ) -> Result<ResourceOpenResult<GraphicsResource<T>>> {
-    let Some((obj_handle, flags, point)) = sync::decode_handle_to_fd_dup(buf) else {
-        return Err(Error::new(EINVAL));
-    };
-    let allowed =
-        DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE | DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE;
-    if flags & !allowed != 0 {
-        return Err(Error::new(EINVAL));
-    }
-    let export_sync_file = flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE != 0;
-    let is_timeline = flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE != 0;
-    if is_timeline && !export_sync_file {
-        return Err(Error::new(EINVAL));
-    }
-    if !is_timeline && point != 0 {
-        return Err(Error::new(EINVAL));
-    }
-    let obj = handle.syncobjs.get(obj_handle)?;
-    let resource = if export_sync_file {
-        let fence = obj.export_fence(if is_timeline { point } else { 0 })?;
+    let decoded = virtgpu_decode::decode_syncobj_handle_to_fd_dup(buf)?;
+    let obj = handle.syncobjs.get(decoded.obj_handle)?;
+    let resource = if decoded.export_sync_file {
+        let fence = obj.export_fence(if decoded.is_timeline { decoded.point } else { 0 })?;
         GraphicsResource::SyncFile(SyncFile::new(b"syncobj", fence))
     } else {
         GraphicsResource::SyncobjFd(SyncobjFd {
@@ -941,27 +880,17 @@ pub(crate) fn render_handle_call_with_handles<T: GraphicsAdapter>(
         return Err(Error::new(EINVAL));
     }
     DrmSyncobjHandle::with(payload, |mut data| {
-        let flags = data.flags();
-        let allowed =
-            DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE | DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE;
-        if data.pad() != 0 || flags & !allowed != 0 {
-            return Err(Error::new(EINVAL));
-        }
-        let import_sync_file = flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE != 0;
-        let is_timeline = flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE != 0;
-        if is_timeline && !import_sync_file {
-            return Err(Error::new(EINVAL));
-        }
-        if !is_timeline && data.point() != 0 {
-            return Err(Error::new(EINVAL));
-        }
-        if import_sync_file {
+        let decoded = virtgpu_decode::validate_syncobj_fd_to_handle(&data)?;
+        if decoded.import_sync_file {
             let sf = match handles {
                 [GraphicsResource::SyncFile(sf)] => sf,
                 _ => return Err(Error::new(EINVAL)),
             };
-            let dst = handle.syncobjs.get(data.handle())?;
-            dst.attach_fence(if is_timeline { data.point() } else { 0 }, sf.fence.clone())?;
+            let dst = handle.syncobjs.get(decoded.handle)?;
+            dst.attach_fence(
+                if decoded.is_timeline { decoded.point } else { 0 },
+                sf.fence.clone(),
+            )?;
             Ok(0)
         } else {
             let obj = match handles {
@@ -1067,14 +996,8 @@ impl<T: GraphicsAdapter> ResourceSync for SyncFile<T> {
     ) -> Result<usize> {
         match metadata[0] {
             sync::SYNC_FILE_INFO => SyncFileInfo::with(payload, |mut data| {
-                if data.flags() != 0 || data.pad() != 0 || data.num_fences() > SYNC_MAX_FENCES {
-                    return Err(Error::new(EINVAL));
-                }
                 let actual = self.fence.leaves.len() as u32;
-                let requested = data.num_fences();
-                if requested > 0 && requested < actual {
-                    return Err(Error::new(EINVAL));
-                }
+                let requested = virtgpu_decode::validate_sync_file_info(actual, &data)?;
                 data.set_name(bytes_to_c_char_32(&self.name));
                 data.set_status(self.fence.status());
                 data.set_flags(0);
@@ -1094,9 +1017,7 @@ impl<T: GraphicsAdapter> ResourceSync for SyncFile<T> {
                 Ok(0)
             }),
             sync::SYNC_SET_DEADLINE => SyncSetDeadline::with(payload, |data| {
-                if data.pad() != 0 {
-                    return Err(Error::new(EINVAL));
-                }
+                virtgpu_decode::validate_sync_set_deadline(&data)?;
                 Ok(0)
             }),
             _ => Err(Error::new(EINVAL)),
@@ -1114,12 +1035,7 @@ impl<T: GraphicsAdapter> ResourceSync for SyncFile<T> {
         if metadata[0] != sync::SYNC_MERGE {
             return Err(Error::new(EINVAL));
         }
-        let Some((name, flags, pad)) = sync::decode_sync_merge_call(payload) else {
-            return Err(Error::new(EINVAL));
-        };
-        if flags != 0 || pad != 0 {
-            return Err(Error::new(EINVAL));
-        }
+        let name = virtgpu_decode::decode_sync_merge_call(payload)?;
         let other = match handles {
             [GraphicsResource::SyncFile(other)] => other,
             _ => return Err(Error::new(EINVAL)),

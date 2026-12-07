@@ -10,20 +10,10 @@ use syscall::{EACCES, EINVAL, ENOENT, ENOMEM, Error, MapFlags, PAGE_SIZE, Result
 
 use crate::render::RenderDevice;
 
-pub const BLOB_OFFSET_SHIFT: u32 = 40;
-pub const BLOB_OFFSET_MASK: u64 = (1u64 << BLOB_OFFSET_SHIFT) - 1;
-pub const MAX_BLOB_SLOT: u32 = (1u32 << 23) - 1;
-pub const MAX_BLOBS_PER_HANDLE: usize = 4096;
-pub const MAX_PRIME_EXPORTS_PER_HANDLE: usize = 4096;
-pub const MAX_BLOB_CMD_SIZE: usize = 64 * 1024;
-
-pub(crate) const PRIME_WIRE_RDWR: u32 = 1 << 0;
-pub(crate) const PRIME_WIRE_CLOEXEC: u32 = 1 << 1;
-pub(crate) const PRIME_WIRE_ALLOWED: u32 = PRIME_WIRE_RDWR | PRIME_WIRE_CLOEXEC;
-
-const ALLOWED_BLOB_FLAGS: u32 = virtgpu::VIRTGPU_BLOB_FLAG_USE_MAPPABLE
-    | virtgpu::VIRTGPU_BLOB_FLAG_USE_SHAREABLE
-    | virtgpu::VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE;
+pub use virtgpu_decode::{
+    BLOB_OFFSET_MASK, BLOB_OFFSET_SHIFT, MAX_BLOB_CMD_SIZE, MAX_BLOB_SLOT, MAX_BLOBS_PER_HANDLE,
+    MAX_PRIME_EXPORTS_PER_HANDLE, PRIME_WIRE_ALLOWED, PRIME_WIRE_RDWR,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BlobCreateParams<'a> {
@@ -182,60 +172,23 @@ impl RenderBlobs {
         context_id: Option<u32>,
         mut data: virtgpu::VirtgpuResourceCreateBlob<'_>,
     ) -> Result<u32> {
-        let features = device.features();
-        if !features.resource_blob {
-            return Err(Error::new(EINVAL));
-        }
-        if data.pad() != 0 || data.pad2() != 0 {
-            return Err(Error::new(EINVAL));
-        }
-        let blob_mem = data.blob_mem();
-        let blob_flags = data.blob_flags();
-        let blob_hints = data.blob_hints();
-        if blob_flags & !ALLOWED_BLOB_FLAGS != 0 {
-            return Err(Error::new(EINVAL));
-        }
-        if blob_flags & virtgpu::VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE != 0 {
-            return Err(Error::new(EINVAL));
-        }
-        if blob_hints & !virtgpu::DRM_VIRTGPU_BLOB_FLAG_HINT_DEFER_MAPPING != 0 {
-            return Err(Error::new(EINVAL));
-        }
-        if blob_mem != virtgpu::VIRTGPU_BLOB_MEM_HOST3D {
-            return Err(Error::new(EINVAL));
-        }
-        if !features.three_d {
-            return Err(Error::new(EINVAL));
-        }
-        if blob_flags & virtgpu::VIRTGPU_BLOB_FLAG_USE_MAPPABLE != 0 && !features.host_visible {
-            return Err(Error::new(EINVAL));
-        }
-        let Some(context_id) = context_id else {
-            return Err(Error::new(EINVAL));
-        };
-        let req_size = data.size();
-        if req_size == 0 {
-            return Err(Error::new(EINVAL));
-        }
-        let aligned_size = req_size
-            .checked_next_multiple_of(PAGE_SIZE as u64)
-            .ok_or(Error::new(EINVAL))?;
-        if aligned_size > BLOB_OFFSET_MASK + 1 || usize::try_from(aligned_size).is_err() {
-            return Err(Error::new(EINVAL));
-        }
+        let decoded = virtgpu_decode::decode_create_blob(
+            device.features(),
+            context_id.is_some(),
+            PAGE_SIZE,
+            &data,
+        )?;
+        let context_id = context_id.ok_or(Error::new(EINVAL))?;
         let cmd = data.cmd();
-        if cmd.len() > MAX_BLOB_CMD_SIZE {
-            return Err(Error::new(EINVAL));
-        }
 
         let slot = self.allocate_slot()?;
         let blob = device.create_blob(BlobCreateParams {
             context_id,
-            blob_mem,
-            blob_flags,
-            size: aligned_size,
-            blob_id: data.blob_id(),
-            blob_hints,
+            blob_mem: decoded.blob_mem,
+            blob_flags: decoded.blob_flags,
+            size: decoded.aligned_size,
+            blob_id: decoded.blob_id,
+            blob_hints: decoded.blob_hints,
             cmd,
         })?;
         let res_id = blob.res_id();
@@ -414,20 +367,11 @@ impl RenderBlobs {
         size: usize,
         flags: MapFlags,
     ) -> Result<usize> {
-        if offset & (1u64 << 63) != 0 || size == 0 {
-            return Err(Error::new(EINVAL));
-        }
-        let slot = (offset >> BLOB_OFFSET_SHIFT) as u32;
-        let in_blob = offset & BLOB_OFFSET_MASK;
-        if in_blob % PAGE_SIZE as u64 != 0 {
-            return Err(Error::new(EINVAL));
-        }
-        let aligned_len = size
-            .checked_next_multiple_of(PAGE_SIZE)
-            .ok_or(Error::new(EINVAL))?;
-        let end = in_blob
-            .checked_add(aligned_len as u64)
-            .ok_or(Error::new(EINVAL))?;
+        let decoded = virtgpu_decode::decode_mmap_bounds(offset, size, PAGE_SIZE)?;
+        let slot = decoded.slot;
+        let in_blob = decoded.in_blob;
+        let end = decoded.end;
+        let pages = decoded.pages;
         let (res_id, blob_size, mappable, writable) = {
             let entry = self.slots.get(&slot).ok_or(Error::new(ENOENT))?;
             if entry.closed {
@@ -447,7 +391,6 @@ impl RenderBlobs {
         if !mappable || end > blob_size {
             return Err(Error::new(EINVAL));
         }
-        let pages = aligned_len / PAGE_SIZE;
         let base = device.map_blob(res_id, pages)?;
         let addr = base
             .checked_add(usize::try_from(in_blob).map_err(|_| Error::new(EINVAL))?)

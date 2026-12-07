@@ -22,23 +22,12 @@ use scheme_utils::{ResourceOpenResult, ResourceSync};
 use syscall::schemev2::NewFdFlags;
 use syscall::{EINVAL, ENODEV, ENOENT, ENOSYS, Error, EventFlags, MODE_CHR, MapFlags, MunmapFlags, Result};
 
-use crate::blob::{
-    BlobCreateParams, ExportCounter, PRIME_WIRE_ALLOWED, PRIME_WIRE_RDWR, RenderBlobs, SharedBlob,
-};
+use crate::blob::{BlobCreateParams, ExportCounter, RenderBlobs, SharedBlob};
 use crate::buffer::BlobBuffer;
 use crate::syncobj::{FenceLeaf, SyncFence};
 use crate::{GraphicsAdapter, GraphicsResource, GraphicsSchemeData, ioctl};
 
-/// The device features render handles report, as Linux's virtio-gpu driver reports them.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RenderFeatures {
-    /// 3D: virtio-gpu's virgl feature, which every 3D capset needs.
-    pub three_d: bool,
-    pub resource_blob: bool,
-    pub context_init: bool,
-    /// The host-visible memory region is mapped, so host blobs can be.
-    pub host_visible: bool,
-}
+pub use virtgpu_decode::RenderFeatures;
 
 /// What a GPU's driver gives render handles. Every value it receives has been checked against
 /// Linux's rules by the request code; it still trusts nothing it reads from the device.
@@ -278,13 +267,7 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
         ctx: &CallerCtx,
     ) -> Result<usize> {
         if metadata[0] == redox_ioctl::drm::PRIME_FD_TO_HANDLE {
-            if payload.len() != 4 {
-                return Err(Error::new(EINVAL));
-            }
-            let flags = u32::from_ne_bytes(payload.try_into().unwrap());
-            if flags != 0 {
-                return Err(Error::new(EINVAL));
-            }
+            virtgpu_decode::decode_prime_fd_to_handle(payload)?;
             let (blob, writable) = match handles {
                 [GraphicsResource::BlobBuffer(blob_buf)] => {
                     (blob_buf.blob.clone(), blob_buf.writable)
@@ -326,15 +309,7 @@ impl<T: GraphicsAdapter> ResourceSync for RenderHandle<T> {
             .get(..8)
             .map(|cmd| u64::from_ne_bytes(cmd.try_into().unwrap()));
         if cmd == Some(redox_ioctl::drm::PRIME_HANDLE_TO_FD) {
-            if buf.len() != 16 {
-                return Err(Error::new(EINVAL));
-            }
-            let bo_handle = u32::from_ne_bytes(buf[8..12].try_into().unwrap());
-            let wire_flags = u32::from_ne_bytes(buf[12..16].try_into().unwrap());
-            if wire_flags & !PRIME_WIRE_ALLOWED != 0 {
-                return Err(Error::new(EINVAL));
-            }
-            let writable = (wire_flags & PRIME_WIRE_RDWR) != 0;
+            let (bo_handle, writable) = virtgpu_decode::decode_prime_handle_to_fd_dup(buf)?;
             let blob = self.blobs.export_blob(bo_handle, writable)?;
             let guard = self.exports.acquire()?;
             return Ok(ResourceOpenResult::ThisScheme {

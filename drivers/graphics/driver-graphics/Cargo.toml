@@ -16,6 +16,7 @@ redox_syscall.workspace = true
 libredox.workspace = true
 
 common = { path = "../../common" }
+virtgpu-decode = { path = "../virtgpu-decode" }
 graphics-ipc.workspace = true
 inputd.workspace = true
 

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "virtgpu-decode"
+description = "Wire decoding and bounds checks for virtio-gpu render and sync requests"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+drm-sys.workspace = true
+redox-ioctl.workspace = true
+redox_syscall.workspace = true
+
+[lints]
+workspace = true
