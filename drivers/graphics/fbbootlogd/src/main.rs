@@ -66,13 +66,18 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         .expect("fbbootlogd: failed to subscribe to input events");
 
     {
-        // Add ourself as log sink
-        let log_file = libredox::Fd::open(
-            "/scheme/log/add_sink",
-            libredox::flag::O_WRONLY | libredox::flag::O_CLOEXEC,
-            0,
-        )
-        .expect("fbbootlogd: failed to open log/add_sink");
+        let raw_fd: usize = std::env::var("LOG_SINK_AUTHORITY_FD")
+            .expect("fbbootlogd: LOG_SINK_AUTHORITY_FD missing")
+            .parse()
+            .expect("fbbootlogd: invalid LOG_SINK_AUTHORITY_FD");
+        std::env::remove_var("LOG_SINK_AUTHORITY_FD");
+        if unsafe { libc::fcntl(raw_fd as libc::c_int, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            panic!(
+                "fbbootlogd: failed to set CLOEXEC on LOG_SINK_AUTHORITY_FD: {}",
+                io::Error::last_os_error()
+            );
+        }
+        let log_file = libredox::Fd::new(raw_fd);
         log_file
             .call_wo(
                 &(log_writer.into_raw_fd() as usize).to_ne_bytes(),
