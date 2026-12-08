@@ -63,6 +63,7 @@ const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
 
 const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1 << 0;
 const VIRTIO_GPU_MAX_SCANOUTS: usize = 16;
+const MAX_CONFIG_EVENT_RETRIES: usize = 16;
 
 #[repr(C)]
 pub struct GpuConfig {
@@ -725,34 +726,47 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
                     .expect("virtio-gpud: failed to complete frame requests");
                 futures::executor::block_on(scheme.adapter_mut().unref_all_delayed());
             }
-            Source::Interrupt => loop {
-                let before_gen = device.transport.config_generation();
+            Source::Interrupt => {
+                let mut drained = false;
+                for attempt in 0..MAX_CONFIG_EVENT_RETRIES {
+                    assert!(attempt < MAX_CONFIG_EVENT_RETRIES);
+                    let before_gen = device.transport.config_generation();
 
-                let events = scheme.adapter().config.events_read.get();
+                    let events = scheme.adapter().config.events_read.get();
 
-                if events & VIRTIO_GPU_EVENT_DISPLAY != 0 {
-                    let (adapter, objects) = scheme.adapter_and_kms_objects_mut();
-                    futures::executor::block_on(async { adapter.update_displays().await.unwrap() });
-                    for connector_id in objects.connector_ids().to_vec() {
-                        // FIXME remove this probe_connector in favor of client driver probing once
-                        // all clients listen for hotplug events.
-                        adapter.probe_connector(objects, connector_id).unwrap();
+                    if events & VIRTIO_GPU_EVENT_DISPLAY != 0 {
+                        scheme
+                            .adapter_mut()
+                            .config
+                            .events_clear
+                            .set(VIRTIO_GPU_EVENT_DISPLAY);
+                        let (adapter, objects) = scheme.adapter_and_kms_objects_mut();
+                        futures::executor::block_on(async {
+                            adapter.update_displays().await.unwrap()
+                        });
+                        for connector_id in objects.connector_ids().to_vec() {
+                            // FIXME remove this probe_connector in favor of client driver probing once
+                            // all clients listen for hotplug events.
+                            adapter.probe_connector(objects, connector_id).unwrap();
+                        }
+                        for connector_id in objects.connector_ids().to_vec() {
+                            scheme.notify_connector_hotplug(connector_id);
+                        }
                     }
-                    for connector_id in objects.connector_ids().to_vec() {
-                        scheme.notify_connector_hotplug(connector_id);
-                    }
-                    scheme
-                        .adapter_mut()
-                        .config
-                        .events_clear
-                        .set(VIRTIO_GPU_EVENT_DISPLAY);
-                }
 
-                let after_gen = device.transport.config_generation();
-                if before_gen == after_gen {
-                    break;
+                    let after_gen = device.transport.config_generation();
+                    let pending = scheme.adapter().config.events_read.get();
+                    if before_gen == after_gen && (pending & VIRTIO_GPU_EVENT_DISPLAY) == 0 {
+                        drained = true;
+                        break;
+                    }
                 }
-            },
+                if !drained {
+                    log::warn!(
+                        "virtio-gpu: config event drain reached limit {MAX_CONFIG_EVENT_RETRIES}; leaving remaining event pending"
+                    );
+                }
+            }
         }
     }
 
