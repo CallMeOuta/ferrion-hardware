@@ -29,11 +29,14 @@ use syscall::dirent::DirentBuf;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error, FmoveFdFlags, Result, Stat, EACCES, EAGAIN, EBADF, EINTR, EINVAL, EISDIR, ENOENT,
-    ENOLCK, EOPNOTSUPP, EOVERFLOW, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
+    ENOLCK, EOPNOTSUPP, EOVERFLOW, EROFS, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
 };
 use zerocopy::TryFromBytes;
 
 use super::Disk;
+use crate::identity::{
+    identity_fpath, identity_fsize, identity_fstat, identity_read, open_identity_bytes,
+};
 use crate::wake::{
     PopOutcome, StepAction, WakeRingConsumer, WorkerWakeMachine, MAX_PIPE_DRAIN_READS,
     MAX_SPIN_ATTEMPTS, PIPE_DRAIN_BUF_BYTES,
@@ -271,6 +274,7 @@ enum RingState<Hw: Hardware, D: Disk> {
 enum Handle<Hw: Hardware, D: Disk> {
     List(Vec<u8>), // entries
     Disk { num: u32, pt: Option<usize> },
+    Identity(u32, Vec<u8>),
     Ring(RingState<Hw, D>),
     SchemeRoot,
 }
@@ -491,6 +495,11 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
             }
 
             Handle::List(list.into_bytes())
+        } else if let Some(result) = open_identity_bytes(path_str, flags, |nsid| {
+            self.disks.get(&nsid).map(|disk| disk.disk.identity())
+        }) {
+            let (nsid, data) = result?;
+            Handle::Identity(nsid, data)
         } else {
             let (nsid, pt) = if let Some(p_pos) = path_str.chars().position(|c| c == 'p') {
                 let nsid_str = &path_str[..p_pos];
@@ -609,7 +618,9 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
 
                 let sq_fd = self.shm_dir.openat(&sq_name, queue_flags, 0)?;
                 let cq_fd = self.shm_dir.openat(&cq_name, queue_flags, 0)?;
-                let pipe_fd = self.pipe_root.openat("", flag::O_CLOEXEC | flag::O_NONBLOCK, 0)?;
+                let pipe_fd = self
+                    .pipe_root
+                    .openat("", flag::O_CLOEXEC | flag::O_NONBLOCK, 0)?;
                 let ring_fds = [sq_fd.raw(), cq_fd.raw(), pipe_fd.raw()];
 
                 let sq = BlockingConsumer::<DiskOpSqe>::from_fd(sq_fd, true, Some(nr_sq_entries))?;
@@ -749,6 +760,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                     Ok(())
                 }
             }
+            Handle::Identity(_, ref data) => identity_fstat(data, stat),
             Handle::Ring(RingState::Active { ref shm, .. }) => {
                 stat.st_mode = MODE_FILE;
                 stat.st_size = shm.len() as u64;
@@ -761,6 +773,9 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
 
     async fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
         let handle = self.handles.get(id)?;
+        if let Handle::Identity(num, _) = handle {
+            return identity_fpath(&self.scheme_name, *num, buf);
+        }
 
         let mut i = 0;
 
@@ -796,6 +811,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                 }
             }
 
+            Handle::Identity(_, _) => return Err(Error::new(EBADF)),
             Handle::Ring(_) => return Err(Error::new(EOPNOTSUPP)),
             Handle::SchemeRoot => return Err(Error::new(EBADF)),
         }
@@ -828,6 +844,8 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                 disk.read(pt, block, buf).await
             }
 
+            Handle::Identity(_, ref data) => identity_read(data, buf, offset),
+
             Handle::SchemeRoot | Handle::Ring { .. } => Err(Error::new(EOPNOTSUPP)),
         }
     }
@@ -846,6 +864,8 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                 let block = offset / u64::from(disk.block_size());
                 disk.write(pt, block, buf).await
             }
+
+            Handle::Identity(_, _) => Err(Error::new(EROFS)),
 
             Handle::List(_) | Handle::SchemeRoot | Handle::Ring { .. } => {
                 Err(Error::new(EOPNOTSUPP))
@@ -873,6 +893,7 @@ impl<T: Disk + Clone + 'static, Hw: Hardware> SchemeAsync for RingDiskSchemeInne
                 }
             }
 
+            Handle::Identity(_, ref data) => Ok(identity_fsize(data)),
             Handle::Ring(_) => Err(Error::new(EOPNOTSUPP)),
             Handle::SchemeRoot => return Err(Error::new(EBADF)),
         }
@@ -940,9 +961,7 @@ impl WakeRingConsumer<DiskOpSqe> for RingPipeConsumer {
                 }
             }
         }
-        log::warn!(
-            "Ring wake pipe drain reached MAX_PIPE_DRAIN_READS ({MAX_PIPE_DRAIN_READS})"
-        );
+        log::warn!("Ring wake pipe drain reached MAX_PIPE_DRAIN_READS ({MAX_PIPE_DRAIN_READS})");
     }
 }
 

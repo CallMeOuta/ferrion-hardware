@@ -159,7 +159,7 @@ impl HbaPort {
         &mut self,
         clb: &mut Dma<[HbaCmdHeader; 32]>,
         ctbas: &mut [Dma<HbaCmdTable>; 32],
-    ) -> Result<u64> {
+    ) -> Result<(u64, driver_block::DiskIdentity)> {
         self.identify_inner(ATA_CMD_IDENTIFY, clb, ctbas)
     }
 
@@ -167,7 +167,7 @@ impl HbaPort {
         &mut self,
         clb: &mut Dma<[HbaCmdHeader; 32]>,
         ctbas: &mut [Dma<HbaCmdTable>; 32],
-    ) -> Result<u64> {
+    ) -> Result<(u64, driver_block::DiskIdentity)> {
         self.identify_inner(ATA_CMD_IDENTIFY_PACKET, clb, ctbas)
     }
 
@@ -177,7 +177,7 @@ impl HbaPort {
         cmd: u8,
         clb: &mut Dma<[HbaCmdHeader; 32]>,
         ctbas: &mut [Dma<HbaCmdTable>; 32],
-    ) -> Result<u64> {
+    ) -> Result<(u64, driver_block::DiskIdentity)> {
         let dest: Dma<[u16; 256]> = Dma::new([0; 256]).unwrap();
 
         let slot = self
@@ -201,44 +201,12 @@ impl HbaPort {
 
         self.ata_stop(slot)?;
 
-        let mut serial = String::new();
-        for word in 10..20 {
-            let d = dest[word];
-            let a = ((d >> 8) as u8) as char;
-            if a != '\0' {
-                serial.push(a);
-            }
-            let b = (d as u8) as char;
-            if b != '\0' {
-                serial.push(b);
-            }
-        }
-
-        let mut firmware = String::new();
-        for word in 23..27 {
-            let d = dest[word];
-            let a = ((d >> 8) as u8) as char;
-            if a != '\0' {
-                firmware.push(a);
-            }
-            let b = (d as u8) as char;
-            if b != '\0' {
-                firmware.push(b);
-            }
-        }
-
-        let mut model = String::new();
-        for word in 27..47 {
-            let d = dest[word];
-            let a = ((d >> 8) as u8) as char;
-            if a != '\0' {
-                model.push(a);
-            }
-            let b = (d as u8) as char;
-            if b != '\0' {
-                model.push(b);
-            }
-        }
+        let serial = driver_block::decode_ata_string(&dest[10..20], driver_block::MAX_SERIAL_LEN);
+        let firmware =
+            driver_block::decode_ata_string(&dest[23..27], driver_block::MAX_FIRMWARE_LEN);
+        let model = driver_block::decode_ata_string(&dest[27..47], driver_block::MAX_MODEL_LEN);
+        let wwn =
+            driver_block::format_ata_wwn(dest[87], &[dest[108], dest[109], dest[110], dest[111]]);
 
         let mut sectors = u64::from(dest[100])
             | (u64::from(dest[101]) << 16)
@@ -254,14 +222,25 @@ impl HbaPort {
 
         info!(
             "Serial: {} Firmware: {} Model: {} {}-bit LBA Size: {} MB",
-            serial.trim(),
-            firmware.trim(),
-            model.trim(),
+            serial,
+            firmware,
+            model,
             lba_bits,
             sectors / 2048
         );
 
-        Ok(sectors * 512)
+        let identity = driver_block::DiskIdentity {
+            bus: String::from("ahci"),
+            model,
+            serial,
+            firmware,
+            namespace: None,
+            wwn,
+            eui64: String::new(),
+            nguid: String::new(),
+        };
+
+        Ok((sectors * 512, identity))
     }
 
     pub fn ata_dma(

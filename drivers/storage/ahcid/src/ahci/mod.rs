@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only AND MIT
 use common::io::Io;
-use driver_block::Disk;
+use driver_block::{Disk, DiskIdentity};
 use log::{error, info};
 
 use self::disk_ata::DiskATA;
@@ -27,6 +27,12 @@ impl Disk for AnyDisk {
         match self {
             Self::Ata(a) => a.size(),
             Self::Atapi(a) => a.size(),
+        }
+    }
+    fn identity(&self) -> DiskIdentity {
+        match self {
+            Self::Ata(a) => a.identity(),
+            Self::Atapi(a) => a.identity(),
         }
     }
     async fn read(&mut self, base: u64, buffer: &mut [u8]) -> syscall::Result<usize> {

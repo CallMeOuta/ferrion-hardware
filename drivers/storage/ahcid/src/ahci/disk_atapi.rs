@@ -6,6 +6,7 @@ use std::ptr;
 
 use byteorder::{BigEndian, ByteOrder};
 use common::dma::Dma;
+use driver_block::DiskIdentity;
 use syscall::error::{Error, Result, EBADF};
 
 use super::hba::{HbaCmdHeader, HbaCmdTable, HbaPort};
@@ -18,6 +19,7 @@ pub struct DiskATAPI {
     id: usize,
     port: &'static mut HbaPort,
     size: u64,
+    identity: DiskIdentity,
     clb: Dma<[HbaCmdHeader; 32]>,
     ctbas: [Dma<HbaCmdTable>; 32],
     _fb: Dma<[u8; 256]>,
@@ -43,7 +45,18 @@ impl DiskATAPI {
 
         port.init(&mut clb, &mut ctbas, &mut fb)?;
 
-        let size = unsafe { port.identify_packet(&mut clb, &mut ctbas).unwrap_or(0) };
+        let (size, identity) = unsafe {
+            port.identify_packet(&mut clb, &mut ctbas)
+                .unwrap_or_else(|_| {
+                    (
+                        0,
+                        DiskIdentity {
+                            bus: String::from("ahci"),
+                            ..DiskIdentity::default()
+                        },
+                    )
+                })
+        };
 
         let mut cmd = [0; 16];
         cmd[0] = SCSI_READ_CAPACITY;
@@ -57,6 +70,7 @@ impl DiskATAPI {
             id,
             port,
             size,
+            identity,
             clb,
             ctbas,
             _fb: fb,
@@ -74,6 +88,10 @@ impl Disk for DiskATAPI {
 
     fn size(&self) -> u64 {
         u64::from(self.blk_count) * u64::from(self.blk_size)
+    }
+
+    fn identity(&self) -> DiskIdentity {
+        self.identity.clone()
     }
 
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {

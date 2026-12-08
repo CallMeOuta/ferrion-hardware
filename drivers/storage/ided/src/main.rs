@@ -7,7 +7,10 @@ use std::thread::{self, sleep};
 use std::time::Duration;
 
 use common::io::Io as _;
-use driver_block::{Disk, DiskScheme, ExecutorTrait, FuturesExecutor};
+use driver_block::{
+    decode_ata_string, format_ata_wwn, Disk, DiskIdentity, DiskScheme, ExecutorTrait,
+    FuturesExecutor, MAX_FIRMWARE_LEN, MAX_MODEL_LEN, MAX_SERIAL_LEN,
+};
 use event::{EventFlags, RawEventQueue};
 use libredox::flag;
 use log::{error, info};
@@ -74,6 +77,10 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
             let AnyDisk::Ata(a) = self;
             a.size()
         }
+        fn identity(&self) -> DiskIdentity {
+            let AnyDisk::Ata(a) = self;
+            a.identity()
+        }
         async fn write(&mut self, block: u64, buffer: &[u8]) -> syscall::Result<usize> {
             let AnyDisk::Ata(a) = self;
             a.write(block, buffer).await
@@ -138,44 +145,10 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
                     chunk[1] = (data >> 16) as u16;
                 }
 
-                let mut serial = String::new();
-                for word in 10..20 {
-                    let d = dest[word];
-                    let a = ((d >> 8) as u8) as char;
-                    if a != '\0' {
-                        serial.push(a);
-                    }
-                    let b = (d as u8) as char;
-                    if b != '\0' {
-                        serial.push(b);
-                    }
-                }
-
-                let mut firmware = String::new();
-                for word in 23..27 {
-                    let d = dest[word];
-                    let a = ((d >> 8) as u8) as char;
-                    if a != '\0' {
-                        firmware.push(a);
-                    }
-                    let b = (d as u8) as char;
-                    if b != '\0' {
-                        firmware.push(b);
-                    }
-                }
-
-                let mut model = String::new();
-                for word in 27..47 {
-                    let d = dest[word];
-                    let a = ((d >> 8) as u8) as char;
-                    if a != '\0' {
-                        model.push(a);
-                    }
-                    let b = (d as u8) as char;
-                    if b != '\0' {
-                        model.push(b);
-                    }
-                }
+                let serial = decode_ata_string(&dest[10..20], MAX_SERIAL_LEN);
+                let firmware = decode_ata_string(&dest[23..27], MAX_FIRMWARE_LEN);
+                let model = decode_ata_string(&dest[27..47], MAX_MODEL_LEN);
+                let wwn = format_ata_wwn(dest[87], &[dest[108], dest[109], dest[110], dest[111]]);
 
                 let mut sectors = u64::from(dest[100])
                     | (u64::from(dest[101]) << 16)
@@ -189,12 +162,23 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
                     48
                 };
 
-                println!("      Serial: {}", serial.trim());
-                println!("      Firmware: {}", firmware.trim());
-                println!("      Model: {}", model.trim());
+                println!("      Serial: {}", serial);
+                println!("      Firmware: {}", firmware);
+                println!("      Model: {}", model);
                 println!("      Size: {} MB", sectors / 2048);
                 println!("      DMA: {}", dma);
                 println!("      {}-bit LBA", lba_bits);
+
+                let identity = DiskIdentity {
+                    bus: String::from("ide"),
+                    model,
+                    serial,
+                    firmware,
+                    namespace: None,
+                    wwn,
+                    eui64: String::new(),
+                    nguid: String::new(),
+                };
 
                 disks.push(AnyDisk::Ata(AtaDisk {
                     chan: chan_lock.clone(),
@@ -203,6 +187,7 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
                     size: sectors * 512,
                     dma,
                     lba_48: lba_bits == 48,
+                    identity,
                 }));
             }
         }

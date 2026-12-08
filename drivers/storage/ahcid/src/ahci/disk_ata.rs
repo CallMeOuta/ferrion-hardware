@@ -3,6 +3,7 @@ use std::convert::TryInto;
 use std::ptr;
 
 use common::dma::Dma;
+use driver_block::DiskIdentity;
 use syscall::error::Result;
 
 use super::hba::{HbaCmdHeader, HbaCmdTable, HbaPort};
@@ -24,6 +25,7 @@ pub struct DiskATA {
     id: usize,
     port: &'static mut HbaPort,
     size: u64,
+    identity: DiskIdentity,
     request_opt: Option<Request>,
     clb: Dma<[HbaCmdHeader; 32]>,
     ctbas: [Dma<HbaCmdTable>; 32],
@@ -46,12 +48,23 @@ impl DiskATA {
 
         port.init(&mut clb, &mut ctbas, &mut fb)?;
 
-        let size = unsafe { port.identify(&mut clb, &mut ctbas).unwrap_or(0) };
+        let (size, identity) = unsafe {
+            port.identify(&mut clb, &mut ctbas).unwrap_or_else(|_| {
+                (
+                    0,
+                    DiskIdentity {
+                        bus: String::from("ahci"),
+                        ..DiskIdentity::default()
+                    },
+                )
+            })
+        };
 
         Ok(DiskATA {
             id: id,
             port: port,
             size: size,
+            identity,
             request_opt: None,
             clb: clb,
             ctbas,
@@ -162,6 +175,10 @@ impl Disk for DiskATA {
 
     fn size(&self) -> u64 {
         self.size
+    }
+
+    fn identity(&self) -> DiskIdentity {
+        self.identity.clone()
     }
 
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {

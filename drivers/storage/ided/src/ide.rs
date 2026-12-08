@@ -164,6 +164,7 @@ pub struct AtaDisk {
     pub size: u64,
     pub dma: bool,
     pub lba_48: bool,
+    pub identity: driver_block::DiskIdentity,
 }
 
 impl Disk for AtaDisk {
@@ -173,6 +174,10 @@ impl Disk for AtaDisk {
 
     fn size(&self) -> u64 {
         self.size
+    }
+
+    fn identity(&self) -> driver_block::DiskIdentity {
+        self.identity.clone()
     }
 
     // NOTE: not async

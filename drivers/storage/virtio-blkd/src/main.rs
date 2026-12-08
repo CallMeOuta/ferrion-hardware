@@ -84,6 +84,7 @@ impl BlockDeviceConfig {
 pub enum BlockRequestTy {
     In = 0,
     Out = 1,
+    GetId = 8,
 }
 
 const_assert_eq!(size_of::<BlockRequestTy>(), 4);

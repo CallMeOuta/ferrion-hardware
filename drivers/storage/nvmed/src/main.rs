@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use common::MemoryType;
-use driver_block::{Disk, PhysAddr, RingDiskScheme};
+use driver_block::{format_hex_if_nonzero, Disk, DiskIdentity, PhysAddr, RingDiskScheme};
 use pcid_interface::{irq_helpers, PciFunctionHandle};
 
 use self::nvme::Nvme;
@@ -19,6 +19,7 @@ mod nvme;
 struct NvmeDisk {
     nvme: Arc<Nvme>,
     ns: NvmeNamespace,
+    identity: DiskIdentity,
 }
 
 impl Disk for NvmeDisk {
@@ -28,6 +29,10 @@ impl Disk for NvmeDisk {
 
     fn size(&self) -> u64 {
         self.ns.blocks * self.ns.block_size
+    }
+
+    fn identity(&self) -> DiskIdentity {
+        self.identity.clone()
     }
 
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
@@ -135,13 +140,13 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
 
     // Try to init namespaces for 5 seconds
     time_arm(&mut time_handle, 5).expect("failed to arm timer");
-    let namespaces = executor.block_on(async {
+    let (ctrl_identity, namespaces) = executor.block_on(async {
         let namespaces_future = nvme.init_with_queues();
         let time_future = time_events.as_mut().next();
         futures::pin_mut!(namespaces_future);
         futures::pin_mut!(time_future);
         match futures::future::select(namespaces_future, time_future).await {
-            futures::future::Either::Left((namespaces, _)) => namespaces,
+            futures::future::Either::Left((result, _)) => result,
             futures::future::Either::Right(_) => panic!("timeout on init"),
         }
     });
@@ -153,11 +158,22 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         namespaces
             .into_iter()
             .map(|(k, ns)| {
+                let identity = DiskIdentity {
+                    bus: String::from("nvme"),
+                    model: ctrl_identity.model.clone(),
+                    serial: ctrl_identity.serial.clone(),
+                    firmware: ctrl_identity.firmware.clone(),
+                    namespace: Some(ns.id),
+                    wwn: String::new(),
+                    eui64: format_hex_if_nonzero(&ns.eui64),
+                    nguid: format_hex_if_nonzero(&ns.nguid),
+                };
                 (
                     k,
                     NvmeDisk {
                         nvme: nvme.clone(),
                         ns,
+                        identity,
                     },
                 )
             })

@@ -20,6 +20,7 @@ pub mod identify;
 pub mod queues;
 
 use self::executor::NvmeExecutor;
+pub use self::identify::NvmeControllerIdentity;
 pub use self::queues::{NvmeCmd, NvmeCmdQueue, NvmeComp, NvmeCompQueue};
 
 #[repr(C, packed)]
@@ -60,6 +61,8 @@ pub struct NvmeNamespace {
     pub id: u32,
     pub blocks: u64,
     pub block_size: u64,
+    pub eui64: [u8; 8],
+    pub nguid: [u8; 16],
 }
 
 pub type CqId = u16;
@@ -409,10 +412,10 @@ impl Nvme {
         q
     }
 
-    pub async fn init_with_queues(&self) -> BTreeMap<u32, NvmeNamespace> {
+    pub async fn init_with_queues(&self) -> (NvmeControllerIdentity, BTreeMap<u32, NvmeNamespace>) {
         log::trace!("preinit");
 
-        self.identify_controller().await;
+        let ctrl_identity = self.identify_controller().await;
 
         let nsids = self.identify_namespace_list(0).await;
 
@@ -440,7 +443,7 @@ impl Nvme {
         self.sq_ivs.write().insert(1, 0);
         self.cq_ivs.write().insert(1, 0);
 
-        namespaces
+        (ctrl_identity, namespaces)
     }
 
     async fn namespace_rw(

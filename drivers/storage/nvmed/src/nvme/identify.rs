@@ -14,12 +14,14 @@ pub struct IdentifyControllerData {
     /// ASCII
     pub serial_no: [u8; 20],
     /// ASCII
-    pub model_no: [u8; 48],
+    pub model_no: [u8; 40],
     /// ASCII
     pub firmware_rev: [u8; 8],
     // TODO: Lots of fields
     pub _4k_pad: [u8; 4096 - 72],
 }
+
+const _: () = assert!(core::mem::size_of::<IdentifyControllerData>() == 4096);
 
 /// See NVME spec section 5.15.2.1.
 #[derive(Clone, Copy)]
@@ -70,12 +72,14 @@ pub struct IdentifyNamespaceData {
     pub nvmsetid: u16,
     pub endgid: u16,
     pub nguid: [u8; 16],
-    pub eui64: u64,
+    pub eui64: [u8; 8],
 
     pub lba_format_support: [LbaFormat; 16],
     pub _rsvd3: [u8; 192],
     pub vendor_specific: [u8; 3712],
 }
+
+const _: () = assert!(core::mem::size_of::<IdentifyNamespaceData>() == 4096);
 
 impl IdentifyNamespaceData {
     pub fn size_in_blocks(&self) -> u64 {
@@ -150,9 +154,16 @@ impl LbaFormat {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct NvmeControllerIdentity {
+    pub model: String,
+    pub serial: String,
+    pub firmware: String,
+}
+
 impl Nvme {
     /// Returns the serial number, model, and firmware, in that order.
-    pub async fn identify_controller(&self) {
+    pub async fn identify_controller(&self) -> NvmeControllerIdentity {
         // TODO: Use same buffer
         let data: Dma<IdentifyControllerData> = unsafe { Dma::zeroed().unwrap().assume_init() };
 
@@ -166,13 +177,10 @@ impl Nvme {
 
         // println!("  - Dumping identify controller");
 
-        let model_cow = String::from_utf8_lossy(&data.model_no);
-        let serial_cow = String::from_utf8_lossy(&data.serial_no);
-        let fw_cow = String::from_utf8_lossy(&data.firmware_rev);
-
-        let model = model_cow.trim();
-        let serial = serial_cow.trim();
-        let firmware = fw_cow.trim();
+        let model = driver_block::sanitize_ascii(&data.model_no, driver_block::MAX_MODEL_LEN);
+        let serial = driver_block::sanitize_ascii(&data.serial_no, driver_block::MAX_SERIAL_LEN);
+        let firmware =
+            driver_block::sanitize_ascii(&data.firmware_rev, driver_block::MAX_FIRMWARE_LEN);
 
         log::info!(
             "  - Model: {} Serial: {} Firmware: {}",
@@ -180,6 +188,12 @@ impl Nvme {
             serial,
             firmware,
         );
+
+        NvmeControllerIdentity {
+            model,
+            serial,
+            firmware,
+        }
     }
     pub async fn identify_namespace_list(&self, base: u32) -> Vec<u32> {
         // TODO: Use buffer
@@ -224,6 +238,8 @@ impl Nvme {
             id: nsid,
             blocks: size,
             block_size,
+            eui64: data.eui64,
+            nguid: data.nguid,
         }
     }
 }

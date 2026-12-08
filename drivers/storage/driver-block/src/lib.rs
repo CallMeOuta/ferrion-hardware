@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only AND MIT
+mod identity;
 mod ring;
 mod wake;
 
@@ -20,9 +21,10 @@ use syscall::dirent::DirentBuf;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error, Result, Stat, EACCES, EAGAIN, EBADF, EINTR, EINVAL, EISDIR, ENOENT, ENOLCK, EOPNOTSUPP,
-    EOVERFLOW, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
+    EOVERFLOW, EROFS, EWOULDBLOCK, MODE_DIR, MODE_FILE, O_DIRECTORY, O_STAT,
 };
 
+pub use crate::identity::*;
 pub use crate::ring::*;
 
 /// Split the read operation into a series of block reads.
@@ -102,6 +104,10 @@ pub trait Disk {
         Err(Error::new(EOPNOTSUPP))
     }
 
+    fn identity(&self) -> DiskIdentity {
+        DiskIdentity::default()
+    }
+
     #[allow(unused_variables)]
     async unsafe fn write_dma(
         &mut self,
@@ -120,6 +126,10 @@ impl<T: Disk + ?Sized> Disk for Box<T> {
 
     fn size(&self) -> u64 {
         (**self).size()
+    }
+
+    fn identity(&self) -> DiskIdentity {
+        (**self).identity()
     }
 
     async fn read(&mut self, block: u64, buffer: &mut [u8]) -> syscall::Result<usize> {
@@ -389,6 +399,7 @@ enum Handle {
     List(Vec<u8>),       // entries
     Disk(u32),           // disk num
     Partition(u32, u32), // disk num, part num
+    Identity(u32, Vec<u8>),
     SchemeRoot,
 }
 
@@ -514,6 +525,11 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
             } else {
                 return Err(Error::new(EISDIR));
             }
+        } else if let Some(result) = open_identity_bytes(path_str, flags, |nsid| {
+            self.disks.get(&nsid).map(|disk| disk.disk().identity())
+        }) {
+            let (nsid, data) = result?;
+            Handle::Identity(nsid, data)
         } else if let Some(p_pos) = path_str.chars().position(|c| c == 'p') {
             let nsid_str = &path_str[..p_pos];
 
@@ -599,11 +615,15 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
                 stat.st_blksize = disk.block_size();
                 Ok(())
             }
+            Handle::Identity(_, ref data) => identity_fstat(data, stat),
             Handle::SchemeRoot => Err(Error::new(EBADF)),
         }
     }
 
     async fn fpath(&mut self, id: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
+        if let Handle::Identity(number, _) = self.handles.get(id)? {
+            return identity_fpath(&self.scheme_name, *number, buf);
+        }
         FpathWriter::with(buf, &self.scheme_name, |w| {
             match *self.handles.get(id)? {
                 Handle::List(_) => (),
@@ -613,7 +633,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
                 Handle::Partition(disk_num, part_num) => {
                     write!(w, "{disk_num}p{part_num}").unwrap();
                 }
-                Handle::SchemeRoot => return Err(Error::new(EBADF)),
+                Handle::Identity(_, _) | Handle::SchemeRoot => return Err(Error::new(EBADF)),
             }
             Ok(())
         })
@@ -647,6 +667,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
                 let block = offset / u64::from(disk.block_size());
                 disk.read(Some(part_num as usize), block, buf).await
             }
+            Handle::Identity(_, ref data) => identity_read(data, buf, offset),
             Handle::SchemeRoot => Err(Error::new(EBADF)),
         }
     }
@@ -661,6 +682,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
     ) -> Result<usize> {
         match *self.handles.get_mut(id)? {
             Handle::List(_) => Err(Error::new(EBADF)),
+            Handle::Identity(_, _) => Err(Error::new(EROFS)),
             Handle::Disk(number) => {
                 let disk = self.disks.get_mut(&number).ok_or(Error::new(EBADF))?;
                 let block = offset / u64::from(disk.block_size());
@@ -694,6 +716,7 @@ impl<T: Disk> SchemeAsync for DiskSchemeInner<T> {
 
                 part.size * u64::from(disk.block_size())
             }
+            Handle::Identity(_, ref data) => identity_fsize(data),
             Handle::SchemeRoot => return Err(Error::new(EBADF)),
         })
     }
