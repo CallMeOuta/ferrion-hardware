@@ -743,7 +743,7 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
                     assert_eq!(header.ty, CommandTy::RespOkNodata);
                     self.displays[scanout_id as usize].active_resource = None;
                     self.displays[scanout_id as usize].active_backing = None;
-                    return Ok(());
+                    continue;
                 };
 
                 let flush_rect: GpuRect = damage
