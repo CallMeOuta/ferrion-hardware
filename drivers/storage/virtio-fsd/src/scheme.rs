@@ -384,7 +384,8 @@ impl<T: FuseTransporter + 'static> SchemeAsync for VirtioFsScheme<T> {
     }
 
     async fn fchmod(&mut self, id: usize, new_mode: u16, ctx: &CallerCtx) -> Result<()> {
-        self.vfs.fchmod(id, new_mode, caller(ctx)).await
+        let caller = self.effective_caller(ctx.pid)?;
+        self.vfs.fchmod(id, new_mode, caller).await
     }
 
     async fn fchown(
@@ -553,7 +554,8 @@ impl<T: FuseTransporter + 'static> SchemeAsync for VirtioFsScheme<T> {
     }
 
     async fn futimens(&mut self, id: usize, times: &[TimeSpec], ctx: &CallerCtx) -> Result<()> {
-        self.vfs.futimens(id, times, caller(ctx)).await
+        let caller = self.effective_caller(ctx.pid)?;
+        self.vfs.futimens(id, times, caller).await
     }
 
     async fn call(
