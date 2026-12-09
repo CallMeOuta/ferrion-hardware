@@ -497,7 +497,11 @@ impl<T: GraphicsAdapter> GraphicsSchemeData<T> {
                 .collect(),
             plane_state: objects
                 .planes()
-                .map(|plane| plane.state.lock().unwrap().clone())
+                .map(|plane| {
+                    let mut state = plane.state.lock().unwrap().clone();
+                    state.fb = None;
+                    state
+                })
                 .collect(),
         })
     }
