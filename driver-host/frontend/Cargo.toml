@@ -29,5 +29,8 @@ inputd = { path = "../base/inputd" }
 redox-ioctl = { path = "../relibc/redox-ioctl" }
 scheme-utils = { path = "../base/scheme-utils" }
 
+[patch."https://gitlab.redox-os.org/redox-os/redox-scheme.git"]
+redox-scheme = { path = "../../vendor/redox-scheme" }
+
 [profile.release]
 panic = "abort"

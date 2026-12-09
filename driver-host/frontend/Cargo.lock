@@ -132,15 +132,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "display-types"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a14d4076790bab27f37a48c0e8fb29993ec8254effcb930b9dab9df29040e2"
-dependencies = [
- "bitflags 2.13.2",
-]
-
-[[package]]
 name = "driver-graphics"
 version = "0.1.0"
 dependencies = [
@@ -151,11 +142,11 @@ dependencies = [
  "inputd",
  "libredox",
  "log",
- "piaf",
  "redox-ioctl",
  "redox-scheme",
  "redox_syscall",
  "scheme-utils",
+ "virtgpu-decode",
 ]
 
 [[package]]
@@ -417,17 +408,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "piaf"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae048a4e0bd9de5acc06d4c5ed23685dfa788ee470731ef82ca248fc41557f6"
-dependencies = [
- "bitflags 2.13.2",
- "display-types",
- "thiserror",
-]
-
-[[package]]
 name = "pico-args"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -485,7 +465,6 @@ dependencies = [
 [[package]]
 name = "redox-scheme"
 version = "0.13.0"
-source = "git+https://gitlab.redox-os.org/redox-os/redox-scheme.git#3514d5696fb8cbbe7d517d37d3074d7cd5cfdded"
 dependencies = [
  "libredox",
  "redox_syscall",
@@ -642,26 +621,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thiserror"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
-dependencies = [
- "thiserror-impl",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -672,6 +631,15 @@ name = "version-compare"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "579a42fc0b8e0c63b76519a339be31bed574929511fa53c1a3acae26eb258f29"
+
+[[package]]
+name = "virtgpu-decode"
+version = "0.1.0"
+dependencies = [
+ "drm-sys",
+ "redox-ioctl",
+ "redox_syscall",
+]
 
 [[package]]
 name = "wasm-bindgen"

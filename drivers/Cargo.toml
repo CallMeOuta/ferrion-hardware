@@ -101,3 +101,6 @@ missing_safety_doc = "warn"
 perf = { level = "deny", priority = -1 }
 precedence = "deny"
 unused_io_amount = "warn"
+
+[patch."https://gitlab.redox-os.org/redox-os/redox-scheme.git"]
+redox-scheme = { path = "../vendor/redox-scheme" }
