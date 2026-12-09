@@ -684,7 +684,27 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
         }
         futures::executor::block_on(async {
             let Some(crtc_id) = new_plane_state.crtc_id else {
-                // FIXME disable output?
+                if plane.driver_data.is_cursor {
+                    let (old_crtc_id, had_fb) = {
+                        let old = plane.state.lock().unwrap();
+                        (old.crtc_id, old.fb.is_some())
+                    };
+                    if let Some(old_crtc_id) = old_crtc_id {
+                        if had_fb {
+                            for connector in objects.connectors() {
+                                let scanout_id = {
+                                    let connector = connector.lock().unwrap();
+                                    if connector.state.crtc_id != old_crtc_id {
+                                        continue;
+                                    }
+                                    connector.driver_data.scanout_id
+                                };
+                                self.disable_cursor(scanout_id).await;
+                            }
+                        }
+                    }
+                    *plane.state.lock().unwrap() = new_plane_state;
+                }
                 return Ok(());
             };
 
