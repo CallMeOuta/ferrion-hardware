@@ -110,7 +110,9 @@ impl<const N: usize> DeviceEnumerator<N> {
                     }
                 }
 
-                let result = futures::executor::block_on(self.hci.attach_device(port_id));
+                let result = futures::executor::block_on(crate::xhci::scheme::assert_send(
+                    self.hci.attach_device(port_id),
+                ));
                 match result {
                     Ok(_) => {
                         info!("Device on port {} was attached", port_id);
@@ -129,7 +131,9 @@ impl<const N: usize> DeviceEnumerator<N> {
                     port_id,
                     self.hci.get_pls(port_id)
                 );
-                let result = futures::executor::block_on(self.hci.detach_device(port_id));
+                let result = futures::executor::block_on(crate::xhci::scheme::assert_send(
+                    self.hci.detach_device(port_id),
+                ));
                 match result {
                     Ok(was_connected) => {
                         if was_connected {

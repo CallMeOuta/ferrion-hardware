@@ -118,7 +118,8 @@ impl<const N: usize> Xhci<N> {
         );
 
         let future = {
-            let mut port_state = self.port_states.get_mut(&port).ok_or(Error::new(ENOENT))?;
+            let mut port_states = self.port_states.write();
+            let port_state = port_states.get_mut(&port).ok_or(Error::new(ENOENT))?;
             let ring = port_state
                 .endpoint_states
                 .get_mut(&EndpNum::new(0))
@@ -297,12 +298,14 @@ impl<const N: usize> Xhci<N> {
     }
 
     pub async fn get_desc(&self, port_id: PortId, slot: u8) -> Result<DevDesc> {
-        let ports = self.ports.lock().unwrap();
-        let port = ports
-            .get(port_id.root_hub_port_index())
-            .ok_or(Error::new(ENOENT))?;
-        if !port.flags().contains(port::PortFlags::CCS) {
-            return Err(Error::new(ENOENT));
+        {
+            let ports = self.ports.lock().unwrap();
+            let port = ports
+                .get(port_id.root_hub_port_index())
+                .ok_or(Error::new(ENOENT))?;
+            if !port.flags().contains(port::PortFlags::CCS) {
+                return Err(Error::new(ENOENT));
+            }
         }
 
         let raw_dd = self.fetch_dev_desc(port_id, slot).await?;

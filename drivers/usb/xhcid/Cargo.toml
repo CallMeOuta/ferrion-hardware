@@ -15,9 +15,9 @@ path = "src/lib.rs"
 
 [dependencies]
 bitflags.workspace = true
-chashmap = "2.2.4"
 crossbeam-channel = "0.5"
 futures.workspace = true
+parking_lot.workspace = true
 plain.workspace = true
 log.workspace = true
 redox_event.workspace = true

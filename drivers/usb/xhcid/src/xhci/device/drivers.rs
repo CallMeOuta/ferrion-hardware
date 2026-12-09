@@ -35,7 +35,8 @@ impl<const N: usize> Xhci<N> {
         // TODO: Now that there are some good error crates, I don't think errno.h error codes are
         // suitable here.
 
-        let ps = self.port_states.get(&port).unwrap();
+        let port_states = self.port_states.read();
+        let ps = port_states.get(&port).unwrap();
         trace!("Spawning driver on port: {}", port);
 
         //TODO: support choosing config?
@@ -134,11 +135,7 @@ impl<const N: usize> Xhci<N> {
                 // hardware, so they start without the hardware right.
                 daemon::without_hardware(&mut cmd);
                 let process = cmd.spawn().or(Err(Error::new(ENOENT)))?;
-                self.drivers.alter(port, |children_opt| {
-                    let mut children = children_opt.unwrap_or_else(|| Vec::new());
-                    children.push(process);
-                    Some(children)
-                });
+                self.drivers.write().entry(port).or_default().push(process);
             } else {
                 debug!(
                     "No driver for port {} iface {} alternate {} class {}.{} proto {}",

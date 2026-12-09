@@ -620,7 +620,8 @@ impl<const N: usize> Xhci<N> {
     pub fn with_ring<T, F: FnOnce(&Ring) -> T>(&self, id: RingId, function: F) -> Option<T> {
         use crate::xhci::RingOrStreams;
 
-        let slot_state = self.port_states.get(&id.port)?;
+        let port_states = self.port_states.read();
+        let slot_state = port_states.get(&id.port)?;
         let endpoint_state = slot_state.endpoint_states.get(&id.endpoint_num)?;
 
         let ring_ref = match endpoint_state.transfer {
@@ -637,7 +638,8 @@ impl<const N: usize> Xhci<N> {
     ) -> Option<T> {
         use crate::xhci::RingOrStreams;
 
-        let mut slot_state = self.port_states.get_mut(&id.port)?;
+        let mut port_states = self.port_states.write();
+        let slot_state = port_states.get_mut(&id.port)?;
         let mut endpoint_state = slot_state.endpoint_states.get_mut(&id.endpoint_num)?;
 
         let ring_ref = match endpoint_state.transfer {

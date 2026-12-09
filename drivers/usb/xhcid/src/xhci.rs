@@ -15,7 +15,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::{process, thread};
 
-use chashmap::CHashMap;
+use parking_lot::RwLock;
+use std::collections::HashMap;
 use common::dma::Dma;
 use common::io::Io;
 use crossbeam_channel::{Receiver, Sender};
@@ -114,10 +115,10 @@ pub struct Xhci<const N: usize> {
     base: *const u8,
 
     drivers_config: DriversConfig,
-    handles: CHashMap<usize, scheme::Handle>,
+    handles: RwLock<HashMap<usize, scheme::Handle>>,
     next_handle: AtomicUsize,
-    port_states: CHashMap<PortId, PortState<N>>,
-    drivers: CHashMap<PortId, Vec<process::Child>>,
+    port_states: RwLock<HashMap<PortId, PortState<N>>>,
+    drivers: RwLock<HashMap<PortId, Vec<process::Child>>>,
     scheme_name: String,
 
     interrupt_method: InterruptMethod,

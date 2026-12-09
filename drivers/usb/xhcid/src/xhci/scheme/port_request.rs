@@ -150,8 +150,9 @@ impl<const N: usize> Xhci<N> {
             PortReqState::WaitingForDeviceBytes(_, _) => return Err(Error::new(EBADF)),
             PortReqState::Tmp | PortReqState::TmpSetup(_) => unreachable!(),
         };
-        let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
-        match &mut *guard {
+        let mut handles = self.handles.write();
+        let guard = handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+        match guard {
             Handle::PortReq(_, ref mut state) => *state = st,
             _ => unreachable!(),
         }
@@ -183,8 +184,9 @@ impl<const N: usize> Xhci<N> {
             PortReqState::Tmp | PortReqState::TmpSetup(_) => unreachable!(),
         };
 
-        let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
-        match &mut *guard {
+        let mut handles = self.handles.write();
+        let guard = handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+        match guard {
             Handle::PortReq(_, ref mut state) => *state = st,
             _ => unreachable!(),
         }

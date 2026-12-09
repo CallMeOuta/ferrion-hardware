@@ -163,76 +163,75 @@ impl<const N: usize> Xhci<N> {
     where
         D: FnMut(&mut Trb, bool) -> ControlFlow,
     {
-        let mut port_state = self.port_state_mut(port_num)?;
+        let future = {
+            let mut port_state = self.port_state_mut(port_num)?;
 
-        let slot = port_state.slot;
+            let slot = port_state.slot;
 
-        let (doorbell_data_stream, doorbell_data_no_stream) = {
-            let endp_desc = port_state
-                .get_endp_desc(endp_num)
-                .ok_or(Error::new(EBADFD))?;
+            let (doorbell_data_stream, doorbell_data_no_stream) = {
+                let endp_desc = port_state
+                    .get_endp_desc(endp_num)
+                    .ok_or(Error::new(EBADFD))?;
 
-            //TODO: clean this up
-            (
-                Self::endp_doorbell(endp_num, endp_desc, stream_id),
-                Self::endp_doorbell(endp_num, endp_desc, 0),
-            )
-        };
+                (
+                    Self::endp_doorbell(endp_num, endp_desc, stream_id),
+                    Self::endp_doorbell(endp_num, endp_desc, 0),
+                )
+            };
 
-        let endp_state = port_state
-            .endpoint_states
-            .get_mut(&endp_num)
-            .ok_or(Error::new(EBADF))?;
+            let endp_state = port_state
+                .endpoint_states
+                .get_mut(&endp_num)
+                .ok_or(Error::new(EBADF))?;
 
-        let (has_streams, ring) = match endp_state {
-            EndpointState {
-                transfer: super::RingOrStreams::Ring(ref mut ring),
-                ..
-            } => (false, ring),
-            EndpointState {
-                transfer: super::RingOrStreams::Streams(stream_ctx_array),
-                ..
-            } => (
-                true,
-                stream_ctx_array
-                    .rings
-                    .get_mut(&1)
-                    .ok_or(Error::new(EBADF))?,
-            ),
-        };
+            let (has_streams, ring) = match endp_state {
+                EndpointState {
+                    transfer: super::RingOrStreams::Ring(ref mut ring),
+                    ..
+                } => (false, ring),
+                EndpointState {
+                    transfer: super::RingOrStreams::Streams(stream_ctx_array),
+                    ..
+                } => (
+                    true,
+                    stream_ctx_array
+                        .rings
+                        .get_mut(&1)
+                        .ok_or(Error::new(EBADF))?,
+                ),
+            };
 
-        let first_index = ring.next_index();
-        let first_cycle = ring.cycle;
-        let mut last_index = first_index;
-        let mut cycle = !first_cycle;
-        while let ControlFlow::Continue = d(&mut ring.trbs[last_index], cycle) {
-            last_index = ring.next_index();
-            cycle = ring.cycle;
-        }
+            let first_index = ring.next_index();
+            let first_cycle = ring.cycle;
+            let mut last_index = first_index;
+            let mut cycle = !first_cycle;
+            while let ControlFlow::Continue = d(&mut ring.trbs[last_index], cycle) {
+                last_index = ring.next_index();
+                cycle = ring.cycle;
+            }
 
-        let future = self.next_transfer_event_trb(
-            RingId {
-                port: port_num,
-                endpoint_num: endp_num,
-                stream_id,
-            },
-            ring,
-            //TODO: find first TRB
-            &ring.trbs[last_index],
-            &ring.trbs[last_index],
-            EventDoorbell::new(
-                self,
-                usize::from(slot),
-                if has_streams {
-                    doorbell_data_stream
-                } else {
-                    doorbell_data_no_stream
+            let future = self.next_transfer_event_trb(
+                RingId {
+                    port: port_num,
+                    endpoint_num: endp_num,
+                    stream_id,
                 },
-            ),
-        );
-        ring.trbs[first_index].set_cycle(first_cycle);
-
-        drop(port_state);
+                ring,
+                &ring.trbs[last_index],
+                &ring.trbs[last_index],
+                EventDoorbell::new(
+                    self,
+                    usize::from(slot),
+                    if has_streams {
+                        doorbell_data_stream
+                    } else {
+                        doorbell_data_no_stream
+                    },
+                ),
+            );
+            ring.trbs[first_index].set_cycle(first_cycle);
+            future
+        };
 
         let trbs = future.await;
         let event_trb = trbs.event_trb;
@@ -270,8 +269,9 @@ impl<const N: usize> Xhci<N> {
     fn port_state_mut(
         &self,
         port: PortId,
-    ) -> Result<chashmap::WriteGuard<'_, PortId, super::PortState<N>>> {
-        self.port_states.get_mut(&port).ok_or(Error::new(EBADF))
+    ) -> Result<parking_lot::MappedRwLockWriteGuard<'_, super::PortState<N>>> {
+        parking_lot::RwLockWriteGuard::try_map(self.port_states.write(), |map| map.get_mut(&port))
+            .map_err(|_| Error::new(EBADF))
     }
 
     pub(super) async fn transfer_read(
@@ -345,29 +345,29 @@ impl<const N: usize> Xhci<N> {
         dma_buf: Option<Dma<[u8]>>,
         direction: PortReqDirection,
     ) -> Result<(u8, u32, Option<Dma<[u8]>>)> {
-        let mut port_state = self
-            .port_states
-            .get_mut(&port_num)
-            .ok_or(Error::new(EBADFD))?;
+        let (max_transfer_size, buffer, idt, estimated_td_size) = {
+            let mut port_states = self.port_states.write();
+            let port_state = port_states
+                .get_mut(&port_num)
+                .ok_or(Error::new(EBADFD))?;
 
-        let endp_desc: &EndpDesc = port_state
-            .get_endp_desc(endp_num)
-            .ok_or(Error::new(EBADFD))?;
+            let endp_desc: &EndpDesc = port_state
+                .get_endp_desc(endp_num)
+                .ok_or(Error::new(EBADFD))?;
 
-        let direction = endp_desc.direction();
+            let direction = endp_desc.direction();
 
-        if endp_desc.is_isoch() {
-            return Err(Error::new(ENOSYS));
-        }
+            if endp_desc.is_isoch() {
+                return Err(Error::new(ENOSYS));
+            }
 
-        if EndpDirection::from(direction) != endp_desc.direction() {
-            return Err(Error::new(EBADF));
-        }
+            if EndpDirection::from(direction) != endp_desc.direction() {
+                return Err(Error::new(EBADF));
+            }
 
-        let max_packet_size = endp_desc.max_packet_size;
-        let max_transfer_size = 65536u32;
+            let max_packet_size = endp_desc.max_packet_size;
+            let max_transfer_size = 65536u32;
 
-        let (buffer, idt, estimated_td_size) = {
             let (buffer, idt) = if dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0) <= 8
                 && max_packet_size >= 8
                 && direction != EndpDirection::In
@@ -396,15 +396,13 @@ impl<const N: usize> Xhci<N> {
                 .ok()
                 .unwrap_or(0x1F),
                 0x1F,
-            ); // one trb per td
-            (buffer, idt, estimated_td_size)
+            );
+            (max_transfer_size, buffer, idt, estimated_td_size)
         };
 
         let stream_id = 1u16;
 
         let mut bytes_left = dma_buf.as_ref().map(|buf| buf.len()).unwrap_or(0);
-
-        drop(port_state);
 
         let event = self
             .execute_transfer(

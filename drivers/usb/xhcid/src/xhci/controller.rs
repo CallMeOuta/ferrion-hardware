@@ -3,7 +3,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::{fs, slice};
 
-use chashmap::CHashMap;
+use parking_lot::RwLock;
+use std::collections::HashMap;
 use common::io::Io;
 use common::timeout::Timeout;
 use log::{debug, warn};
@@ -159,10 +160,10 @@ impl<const N: usize> Xhci<N> {
             cmd: Mutex::new(cmd),
             primary_event_ring: Mutex::new(EventRing::new::<N>(cap.ac64())?),
             drivers_config,
-            handles: CHashMap::new(),
+            handles: RwLock::new(HashMap::new()),
             next_handle: AtomicUsize::new(0),
-            port_states: CHashMap::new(),
-            drivers: CHashMap::new(),
+            port_states: RwLock::new(HashMap::new()),
+            drivers: RwLock::new(HashMap::new()),
             scheme_name,
 
             interrupt_method,

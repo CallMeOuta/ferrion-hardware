@@ -89,7 +89,7 @@ impl<const N: usize> Xhci<N> {
     }
 
     pub async fn attach_device(&self, port_id: PortId) -> syscall::Result<()> {
-        if self.port_states.contains_key(&port_id) {
+        if self.port_states.read().contains_key(&port_id) {
             debug!("Already contains port {}", port_id);
             return Err(syscall::Error::new(EAGAIN));
         }
@@ -163,28 +163,22 @@ impl<const N: usize> Xhci<N> {
                 ))
                 .collect::<BTreeMap<_, _>>(),
             };
-            self.port_states.insert(port_id, port_state);
+            self.port_states.write().insert(port_id, port_state);
             debug!("Got port states!");
 
             // Ensure correct packet size is used
             let dev_desc_8_byte = self.fetch_dev_desc_8_byte(port_id, slot).await?;
+            match self
+                .update_max_packet_size(port_id, slot, dev_desc_8_byte)
+                .await
             {
-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
-
-                let mut input = port_state.input_context.lock().unwrap();
-
-                match self
-                    .update_max_packet_size(&mut *input, slot, dev_desc_8_byte)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(err) => {
-                        error!(
-                            "Failed to update max packet size for port {}: `{}`",
-                            port_id, err
-                        );
-                        return Err(err);
-                    }
+                Ok(()) => {}
+                Err(err) => {
+                    error!(
+                        "Failed to update max packet size for port {}: `{}`",
+                        port_id, err
+                    );
+                    return Err(err);
                 }
             }
 
@@ -203,19 +197,10 @@ impl<const N: usize> Xhci<N> {
                     return Err(err);
                 }
             };
-            self.port_states.get_mut(&port_id).unwrap().dev_desc = Some(dev_desc);
+            self.port_states.write().get_mut(&port_id).unwrap().dev_desc = Some(dev_desc);
 
             debug!("Got the port states again!");
-            {
-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
-
-                let mut input = port_state.input_context.lock().unwrap();
-                debug!("Got the input context!");
-                let dev_desc = port_state.dev_desc.as_ref().unwrap();
-
-                self.update_default_control_pipe(&mut *input, slot, dev_desc)
-                    .await?;
-            }
+            self.update_default_control_pipe(port_id, slot).await?;
 
             debug!("Updated the default control pipe");
 
@@ -233,7 +218,8 @@ impl<const N: usize> Xhci<N> {
     }
 
     pub async fn detach_device(&self, port_id: PortId) -> Result<bool> {
-        if let Some(children) = self.drivers.remove(&port_id) {
+        let children = self.drivers.write().remove(&port_id);
+        if let Some(children) = children {
             for mut child in children {
                 info!("killing driver process {} for port {}", child.id(), port_id);
                 match child.kill() {
@@ -280,7 +266,8 @@ impl<const N: usize> Xhci<N> {
             }
         }
 
-        if let Some(state) = self.port_states.remove(&port_id) {
+        let state = self.port_states.write().remove(&port_id);
+        if let Some(state) = state {
             debug!("disabling port slot {} for port {}", state.slot, port_id);
             let result = self.disable_port_slot(state.slot).await.and(Ok(true));
             debug!(

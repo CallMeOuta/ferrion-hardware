@@ -24,6 +24,10 @@ use std::{cmp, str};
 
 use common::io::Io;
 use futures::executor::block_on;
+
+pub(in crate::xhci) fn assert_send<F: core::future::Future + Send>(f: F) -> F {
+    f
+}
 use log::{info, trace};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
@@ -197,11 +201,8 @@ impl Handle {
 
 impl<const N: usize> Xhci<N> {
     fn port_desc_json(&self, port_id: PortId) -> Result<Vec<u8>> {
-        let dev_desc = &self
-            .port_states
-            .get(&port_id)
-            .ok_or(Error::new(ENOENT))?
-            .dev_desc;
+        let port_states = self.port_states.read();
+        let dev_desc = &port_states.get(&port_id).ok_or(Error::new(ENOENT))?.dev_desc;
         serde_json::to_vec(dev_desc).or(Err(Error::new(EIO)))
     }
     fn write_dyn_string(string: &[u8], buf: &mut [u8], offset: usize) -> usize {
@@ -285,6 +286,7 @@ impl<const N: usize> Xhci<N> {
 
             if self.slot_state(
                 self.port_states
+                    .read()
                     .get(&port_num)
                     .ok_or(Error::new(ENOENT))?
                     .slot as usize,
@@ -334,7 +336,8 @@ impl<const N: usize> Xhci<N> {
             return Err(Error::new(EISDIR));
         };
         let mut contents = Vec::new();
-        let ps = self.port_states.get(&port_num).ok_or(Error::new(ENOENT))?;
+        let port_states = self.port_states.read();
+        let ps = port_states.get(&port_num).ok_or(Error::new(ENOENT))?;
 
         /*for (ep_num, _) in self.dev_ctx.contexts[ps.slot as usize].endpoints.iter().enumerate().filter(|(_, ep)| ep.a.read() & 0b111 == 1) {
             write!(contents, "{}\n", ep_num).unwrap();
@@ -423,7 +426,7 @@ impl<const N: usize> Xhci<N> {
 impl<const N: usize> SchemeSync for &Xhci<N> {
     fn scheme_root(&mut self) -> Result<usize> {
         let fd = self.next_handle.fetch_add(1, atomic::Ordering::Relaxed);
-        self.handles.insert(fd, Handle::SchemeRoot);
+        self.handles.write().insert(fd, Handle::SchemeRoot);
         Ok(fd)
     }
     fn openat(
@@ -434,7 +437,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
-        let full_path = match *self.handles.get(&dirfd).ok_or(Error::new(EBADF))? {
+        let full_path = match *self.handles.read().get(&dirfd).ok_or(Error::new(EBADF))? {
             Handle::SchemeRoot => path_str.trim_start_matches('/').to_string(),
             Handle::Port(port_num, _) => {
                 let clean_path = path_str.trim_start_matches('/');
@@ -492,7 +495,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
 
         trace!("OPENED {} to FD={}, handle: {:?}", full_path, fd, handle);
 
-        self.handles.insert(fd, handle);
+        self.handles.write().insert(fd, handle);
 
         Ok(OpenResult::ThisScheme {
             number: fd,
@@ -501,9 +504,10 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
     }
 
     fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
-        let guard = self.handles.get(&id).ok_or(Error::new(EBADF))?;
+        let handles = self.handles.read();
+        let guard = handles.get(&id).ok_or(Error::new(EBADF))?;
 
-        stat.st_mode = match (&*guard).get_handle_type() {
+        stat.st_mode = match guard.get_handle_type() {
             HandleType::Directory => MODE_DIR,
             HandleType::File => MODE_FILE,
             HandleType::Character => MODE_CHR,
@@ -527,7 +531,8 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
 
     fn fpath(&mut self, fd: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
         FpathWriter::with(buf, "xhci", |w| {
-            let handle = self.handles.get(&fd).ok_or(Error::new(EBADF))?;
+            let handles = self.handles.read();
+            let handle = handles.get(&fd).ok_or(Error::new(EBADF))?;
             write!(w, "{}", handle.to_path()).unwrap();
             Ok(())
         })
@@ -542,43 +547,73 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         _ctx: &CallerCtx,
     ) -> Result<usize> {
         let offset = offset as usize;
-        let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
-        trace!(
-            "READ fd={}, handle={:?}, buf=(addr {:p}, length {})",
-            fd,
-            guard,
-            buf.as_ptr(),
-            buf.len()
-        );
-        match &mut *guard {
-            Handle::TopLevel(ref src_buf)
-            | Handle::Port(_, ref src_buf)
-            | Handle::PortDesc(_, ref src_buf)
-            | Handle::Endpoints(_, ref src_buf)
-            | Handle::Endpoint(_, _, EndpointHandleTy::Root(ref src_buf)) => {
-                let max_bytes_to_read = cmp::min(src_buf.len(), buf.len());
-                let bytes_to_read = cmp::max(max_bytes_to_read, offset) - offset;
+        enum ReadAction {
+            Copied(usize),
+            EndpointCtl(PortId, EndpNum),
+            EndpointData(PortId, EndpNum),
+            PortState(PortId),
+            PortReq(PortId, PortReqState),
+        }
 
-                buf[..bytes_to_read].copy_from_slice(&src_buf[..bytes_to_read]);
+        let action = {
+            let mut handles = self.handles.write();
+            let guard = handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+            trace!(
+                "READ fd={}, handle={:?}, buf=(addr {:p}, length {})",
+                fd,
+                guard,
+                buf.as_ptr(),
+                buf.len()
+            );
+            match guard {
+                Handle::TopLevel(ref src_buf)
+                | Handle::Port(_, ref src_buf)
+                | Handle::PortDesc(_, ref src_buf)
+                | Handle::Endpoints(_, ref src_buf)
+                | Handle::Endpoint(_, _, EndpointHandleTy::Root(ref src_buf)) => {
+                    let max_bytes_to_read = cmp::min(src_buf.len(), buf.len());
+                    let bytes_to_read = cmp::max(max_bytes_to_read, offset) - offset;
 
-                Ok(bytes_to_read)
+                    buf[..bytes_to_read].copy_from_slice(&src_buf[..bytes_to_read]);
+
+                    ReadAction::Copied(bytes_to_read)
+                }
+                Handle::ConfigureEndpoints(_)
+                | Handle::AttachDevice(_)
+                | Handle::DetachDevice(_)
+                | Handle::SchemeRoot => return Err(Error::new(EBADF)),
+                &mut Handle::Endpoint(port_num, endp_num, ref st) => match st {
+                    EndpointHandleTy::Ctl => ReadAction::EndpointCtl(port_num, endp_num),
+                    EndpointHandleTy::Data => ReadAction::EndpointData(port_num, endp_num),
+                    EndpointHandleTy::Root(_) => return Err(Error::new(EBADF)),
+                },
+                &mut Handle::PortState(port_num) => ReadAction::PortState(port_num),
+                &mut Handle::PortReq(port_num, ref mut st) => {
+                    let state = std::mem::replace(st, PortReqState::Tmp);
+                    ReadAction::PortReq(port_num, state)
+                }
             }
-            Handle::ConfigureEndpoints(_) => Err(Error::new(EBADF)),
-            Handle::AttachDevice(_) => Err(Error::new(EBADF)),
-            Handle::DetachDevice(_) => Err(Error::new(EBADF)),
-            Handle::SchemeRoot => Err(Error::new(EBADF)),
+        };
 
-            &mut Handle::Endpoint(port_num, endp_num, ref mut st) => match st {
-                EndpointHandleTy::Ctl => self.on_read_endp_ctl(port_num, endp_num, buf),
-                EndpointHandleTy::Data => block_on(self.on_read_endp_data(port_num, endp_num, buf)),
-                EndpointHandleTy::Root(_) => Err(Error::new(EBADF)),
-            },
-            &mut Handle::PortState(port_num) => {
-                let ps = self.port_states.get(&port_num).ok_or(Error::new(EBADF))?;
+        match action {
+            ReadAction::Copied(bytes_to_read) => Ok(bytes_to_read),
+            ReadAction::EndpointCtl(port_num, endp_num) => {
+                self.on_read_endp_ctl(port_num, endp_num, buf)
+            }
+            ReadAction::EndpointData(port_num, endp_num) => {
+                block_on(assert_send(self.on_read_endp_data(port_num, endp_num, buf)))
+            }
+            ReadAction::PortState(port_num) => {
+                let slot = self
+                    .port_states
+                    .read()
+                    .get(&port_num)
+                    .ok_or(Error::new(EBADF))?
+                    .slot;
                 let ctx = self
                     .dev_ctx
                     .contexts
-                    .get(ps.slot as usize)
+                    .get(slot as usize)
                     .ok_or(Error::new(EBADF))?;
                 let state = ((ctx.slot.d.read() & SLOT_CONTEXT_STATE_MASK)
                     >> SLOT_CONTEXT_STATE_SHIFT) as u8;
@@ -597,10 +632,8 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
 
                 Ok(Xhci::<N>::write_dyn_string(string, buf, offset))
             }
-            &mut Handle::PortReq(port_num, ref mut st) => {
-                let state = std::mem::replace(st, PortReqState::Tmp);
-                drop(guard); // release the lock
-                block_on(self.handle_port_req_read(fd, port_num, state, buf))
+            ReadAction::PortReq(port_num, state) => {
+                block_on(assert_send(self.handle_port_req_read(fd, port_num, state, buf)))
             }
         }
     }
@@ -612,49 +645,71 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
-        let mut guard = self.handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
-        trace!(
-            "WRITE fd={}, handle={:?}, buf=(addr {:p}, length {})",
-            fd,
-            guard,
-            buf.as_ptr(),
-            buf.len()
-        );
+        enum WriteAction {
+            ConfigureEndpoints(PortId),
+            AttachDevice(PortId),
+            DetachDevice(PortId),
+            EndpointCtl(PortId, EndpNum),
+            EndpointData(PortId, EndpNum),
+            PortReq(PortId, PortReqState),
+        }
 
-        match &mut *guard {
-            &mut Handle::ConfigureEndpoints(port_num) => {
-                block_on(self.configure_endpoints(port_num, buf))?;
-                Ok(buf.len())
-            }
-            &mut Handle::AttachDevice(port_num) => {
-                //TODO: accept some arguments in buffer?
-                block_on(self.attach_device(port_num))?;
-                Ok(buf.len())
-            }
-            &mut Handle::DetachDevice(port_num) => {
-                //TODO: accept some arguments in buffer?
-                block_on(self.detach_device(port_num))?;
-                Ok(buf.len())
-            }
-            &mut Handle::Endpoint(port_num, endp_num, ref ep_file_ty) => match ep_file_ty {
-                EndpointHandleTy::Ctl => block_on(self.on_write_endp_ctl(port_num, endp_num, buf)),
-                EndpointHandleTy::Data => {
-                    block_on(self.on_write_endp_data(port_num, endp_num, buf))
+        let action = {
+            let mut handles = self.handles.write();
+            let guard = handles.get_mut(&fd).ok_or(Error::new(EBADF))?;
+            trace!(
+                "WRITE fd={}, handle={:?}, buf=(addr {:p}, length {})",
+                fd,
+                guard,
+                buf.as_ptr(),
+                buf.len()
+            );
+
+            match guard {
+                &mut Handle::ConfigureEndpoints(port_num) => {
+                    WriteAction::ConfigureEndpoints(port_num)
                 }
-                EndpointHandleTy::Root(_) => return Err(Error::new(EBADF)),
-            },
-            &mut Handle::PortReq(port_num, ref mut st) => {
-                let state = std::mem::replace(st, PortReqState::Tmp);
-                drop(guard); // release the lock
-                block_on(self.handle_port_req_write(fd, port_num, state, buf))
+                &mut Handle::AttachDevice(port_num) => WriteAction::AttachDevice(port_num),
+                &mut Handle::DetachDevice(port_num) => WriteAction::DetachDevice(port_num),
+                &mut Handle::Endpoint(port_num, endp_num, ref ep_file_ty) => match ep_file_ty {
+                    EndpointHandleTy::Ctl => WriteAction::EndpointCtl(port_num, endp_num),
+                    EndpointHandleTy::Data => WriteAction::EndpointData(port_num, endp_num),
+                    EndpointHandleTy::Root(_) => return Err(Error::new(EBADF)),
+                },
+                &mut Handle::PortReq(port_num, ref mut st) => {
+                    let state = std::mem::replace(st, PortReqState::Tmp);
+                    WriteAction::PortReq(port_num, state)
+                }
+                _ => return Err(Error::new(EBADF)),
             }
-            // TODO: Introduce PortReqState::Waiting, which this write call changes to
-            // PortReqState::ReadyToWrite when all bytes are written.
-            _ => Err(Error::new(EBADF)),
+        };
+
+        match action {
+            WriteAction::ConfigureEndpoints(port_num) => {
+                block_on(assert_send(self.configure_endpoints(port_num, buf)))?;
+                Ok(buf.len())
+            }
+            WriteAction::AttachDevice(port_num) => {
+                block_on(assert_send(self.attach_device(port_num)))?;
+                Ok(buf.len())
+            }
+            WriteAction::DetachDevice(port_num) => {
+                block_on(assert_send(self.detach_device(port_num)))?;
+                Ok(buf.len())
+            }
+            WriteAction::EndpointCtl(port_num, endp_num) => {
+                block_on(assert_send(self.on_write_endp_ctl(port_num, endp_num, buf)))
+            }
+            WriteAction::EndpointData(port_num, endp_num) => {
+                block_on(assert_send(self.on_write_endp_data(port_num, endp_num, buf)))
+            }
+            WriteAction::PortReq(port_num, state) => {
+                block_on(assert_send(self.handle_port_req_write(fd, port_num, state, buf)))
+            }
         }
     }
 
     fn on_close(&mut self, fd: usize) {
-        self.handles.remove(&fd);
+        self.handles.write().remove(&fd);
     }
 }

@@ -2,9 +2,8 @@
 use common::dma::Dma;
 use common::io::Io;
 use log::{debug, error, info, trace, warn};
-use syscall::error::{Error, Result, EIO};
+use syscall::error::{Error, Result, EBADFD, EIO};
 
-use crate::driver_interface::DevDesc;
 use crate::xhci::context::{InputContext, SLOT_CONTEXT_STATE_MASK, SLOT_CONTEXT_STATE_SHIFT};
 use crate::xhci::extended::ProtocolSpeed;
 use crate::xhci::ring::Ring;
@@ -14,7 +13,7 @@ use crate::xhci::{usb, PortId, Xhci};
 
 impl<const N: usize> Xhci<N> {
     pub fn slot(&self, port_num: PortId) -> Result<u8> {
-        Ok(self.port_states.get(&port_num).ok_or(Error::new(EIO))?.slot)
+        Ok(self.port_states.read().get(&port_num).ok_or(Error::new(EIO))?.slot)
     }
 
     pub async fn enable_port_slot(&self, slot_ty: u8) -> Result<u8> {
@@ -48,69 +47,71 @@ impl<const N: usize> Xhci<N> {
     }
     pub async fn update_max_packet_size(
         &self,
-        input_context: &mut Dma<InputContext<N>>,
+        port_id: PortId,
         slot_id: u8,
         dev_desc: usb::DeviceDescriptor8Byte,
     ) -> Result<()> {
         let new_max_packet_size = if dev_desc.major_usb_vers() <= 2 {
-            // For USB 2.0 and below, packet_size is in bytes
             u32::from(dev_desc.packet_size)
         } else {
-            // For later USB versions, packet_size is the shift
             1u32 << dev_desc.packet_size
         };
         debug!(
             "Setting new packet size of slot {} to {}",
             slot_id, new_max_packet_size
         );
-        let mut b = input_context.device.endpoints[0].b.read();
-        b &= 0x0000_FFFF;
-        b |= (new_max_packet_size) << 16;
-        input_context.device.endpoints[0].b.write(b);
+        let input_context_physical = {
+            let port_states = self.port_states.read();
+            let port_state = port_states.get(&port_id).ok_or(Error::new(EBADFD))?;
+            let mut input_context = port_state.input_context.lock().unwrap();
+            let mut b = input_context.device.endpoints[0].b.read();
+            b &= 0x0000_FFFF;
+            b |= new_max_packet_size << 16;
+            input_context.device.endpoints[0].b.write(b);
+            input_context.physical()
+        };
 
         let (event_trb, command_trb) = self
             .execute_command(|trb, cycle| {
-                trb.evaluate_context(slot_id, input_context.physical(), false, cycle)
+                trb.evaluate_context(slot_id, input_context_physical, false, cycle)
             })
             .await;
 
         handle_event_trb("EVALUATE_CONTEXT", &event_trb, &command_trb)?;
-        //self.event_handler_finished();
 
         Ok(())
     }
 
-    pub async fn update_default_control_pipe(
-        &self,
-        input_context: &mut Dma<InputContext<N>>,
-        slot_id: u8,
-        dev_desc: &DevDesc,
-    ) -> Result<()> {
+    pub async fn update_default_control_pipe(&self, port_id: PortId, slot_id: u8) -> Result<()> {
         debug!("Updating default control pipe!");
-        input_context.add_context.write(1 << 1);
-        input_context.drop_context.write(0);
-
-        let new_max_packet_size = if dev_desc.major_version() <= 2 {
-            // For USB 2.0 and below, packet_size is in bytes
-            u32::from(dev_desc.packet_size)
-        } else {
-            // For later USB versions, packet_size is the shift
-            1u32 << dev_desc.packet_size
+        let input_context_physical = {
+            let port_states = self.port_states.read();
+            let port_state = port_states.get(&port_id).ok_or(Error::new(EBADFD))?;
+            let dev_desc = port_state.dev_desc.as_ref().unwrap();
+            let new_max_packet_size = if dev_desc.major_version() <= 2 {
+                u32::from(dev_desc.packet_size)
+            } else {
+                1u32 << dev_desc.packet_size
+            };
+            let mut input_context = port_state.input_context.lock().unwrap();
+            debug!("Got the input context!");
+            input_context.add_context.write(1 << 1);
+            input_context.drop_context.write(0);
+            let mut b = input_context.device.endpoints[0].b.read();
+            b &= 0x0000_FFFF;
+            b |= new_max_packet_size << 16;
+            input_context.device.endpoints[0].b.write(b);
+            input_context.physical()
         };
-        let mut b = input_context.device.endpoints[0].b.read();
-        b &= 0x0000_FFFF;
-        b |= (new_max_packet_size) << 16;
-        input_context.device.endpoints[0].b.write(b);
 
         let (event_trb, command_trb) = self
             .execute_command(|trb, cycle| {
-                trb.evaluate_context(slot_id, input_context.physical(), false, cycle)
+                trb.evaluate_context(slot_id, input_context_physical, false, cycle)
             })
             .await;
         debug!("Completed the command to update the default control pipe");
 
         handle_event_trb("EVALUATE_CONTEXT", &event_trb, &command_trb)?;
-        //self.event_handler_finished();
 
         Ok(())
     }
@@ -129,7 +130,7 @@ impl<const N: usize> Xhci<N> {
         let mut parent_hub_slot_id = 0u8;
         let mut parent_port_num = 0u8;
         if let Some((parent_port, port_num)) = port.parent() {
-            match self.port_states.get(&parent_port) {
+            match self.port_states.read().get(&parent_port) {
                 Some(parent_state) => {
                     // parent info must be supplied if:
                     let mut needs_parent_info = false;

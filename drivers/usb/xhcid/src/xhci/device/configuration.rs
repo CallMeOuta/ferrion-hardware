@@ -113,16 +113,14 @@ impl<const N: usize> Xhci<N> {
         }
     }
 
-    fn port_state(&self, port: PortId) -> Result<chashmap::ReadGuard<'_, PortId, PortState<N>>> {
-        self.port_states.get(&port).ok_or(Error::new(EBADF))
-    }
     async fn configure_endpoints_once(
         &self,
         port: PortId,
         req: &ConfigureEndpointsReq,
     ) -> Result<()> {
         let (endp_desc_count, new_context_entries, configuration_value) = {
-            let mut port_state = self.port_states.get_mut(&port).ok_or(Error::new(EBADFD))?;
+            let mut port_states = self.port_states.write();
+            let port_state = port_states.get_mut(&port).ok_or(Error::new(EBADFD))?;
 
             port_state.cfg_idx = Some(req.config_desc);
 
@@ -170,7 +168,8 @@ impl<const N: usize> Xhci<N> {
         })?;
 
         {
-            let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
+            let port_states = self.port_states.read();
+            let port_state = port_states.get(&port).ok_or(Error::new(EBADFD))?;
             let mut input_context = port_state.input_context.lock().unwrap();
 
             // Configure the slot context as well, which holds the last index of the endp descs.
@@ -215,7 +214,8 @@ impl<const N: usize> Xhci<N> {
         for endp_idx in 0..endp_desc_count as u8 {
             let endp_num = EndpNum::new(endp_idx + 1);
 
-            let mut port_state = self.port_states.get_mut(&port).ok_or(Error::new(EBADFD))?;
+            let mut port_states = self.port_states.write();
+            let port_state = port_states.get_mut(&port).ok_or(Error::new(EBADFD))?;
             let dev_desc = port_state.dev_desc.as_ref().unwrap();
             let endp_desc = port_state.get_endp_desc(endp_num).ok_or_else(|| {
                 warn!("failed to find endpoint {}", endp_num.get());
@@ -363,9 +363,13 @@ impl<const N: usize> Xhci<N> {
         }
 
         {
-            let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
-            let slot = port_state.slot;
-            let input_context_physical = port_state.input_context.lock().unwrap().physical();
+            let (slot, input_context_physical) = {
+                let port_states = self.port_states.read();
+                let port_state = port_states.get(&port).ok_or(Error::new(EBADFD))?;
+                let slot = port_state.slot;
+                let phys = port_state.input_context.lock().unwrap().physical();
+                (slot, phys)
+            };
 
             let (event_trb, command_trb) = self
                 .execute_command(|trb, cycle| {
@@ -402,7 +406,8 @@ impl<const N: usize> Xhci<N> {
         }
 
         let already_configured = {
-            let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
+            let port_states = self.port_states.read();
+            let port_state = port_states.get(&port).ok_or(Error::new(EBADFD))?;
             port_state.cfg_idx == Some(req.config_desc)
         };
 
@@ -415,7 +420,8 @@ impl<const N: usize> Xhci<N> {
                 // We should only set the interface alternate setting if there are different ones
                 // Some devices stall if there is only one alternate setting (0) and set_interface is used
                 let must_set_interface = {
-                    let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
+                    let port_states = self.port_states.read();
+                    let port_state = port_states.get(&port).ok_or(Error::new(EBADFD))?;
                     port_state
                         .dev_desc
                         .as_ref()
