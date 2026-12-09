@@ -83,7 +83,7 @@ impl V2DisplayMap {
         Ok(crtc_connector_map)
     }
 
-    pub fn new(display_handle: DrmHandle) -> io::Result<Self> {
+    pub fn new(display_handle: DrmHandle, active: bool) -> io::Result<Self> {
         drm_ffi::set_capability(
             display_handle.as_fd(),
             u64::from(REDOX_DRM_CLIENT_CAP_HOTPLUG_EVENTS),
@@ -91,28 +91,80 @@ impl V2DisplayMap {
         )
         .unwrap();
 
-        let crtc_connector_map = Self::map_connectors_to_crtcs(&display_handle, None)?;
+        let mut map = Self {
+            display_handle,
+            displays: Vec::new(),
+        };
+        if active {
+            map.resume()?;
+        }
+        Ok(map)
+    }
 
-        let mut displays = vec![];
+    pub fn is_attached(&self) -> bool {
+        !self.displays.is_empty()
+    }
+
+    pub fn suspend(&mut self) {
+        for (_crtc, fb, buffer) in self.displays.drain(..) {
+            let _ = self.display_handle.destroy_framebuffer(fb);
+            let _ = buffer.destroy(&self.display_handle);
+        }
+        assert!(self.displays.is_empty());
+    }
+
+    pub fn resume(&mut self) -> io::Result<()> {
+        if !self.displays.is_empty() {
+            return Ok(());
+        }
+        let crtc_connector_map = Self::map_connectors_to_crtcs(&self.display_handle, None)?;
+        let mut displays: Vec<(crtc::Handle, framebuffer::Handle, CpuBackedBuffer)> = Vec::new();
         for (crtc, (connector_info, preferred_mode)) in crtc_connector_map {
             let crtc = crtc::Handle::from(crtc);
             let (width, height) = preferred_mode.size();
-            let mut buffer = CpuBackedBuffer::new(
-                &display_handle,
+            let mut buffer = match CpuBackedBuffer::new(
+                &self.display_handle,
                 (width.into(), height.into()),
                 DrmFourcc::Argb8888,
                 32,
-            )?;
+            ) {
+                Ok(buffer) => buffer,
+                Err(err) => {
+                    for (_c, fb, buf) in displays.drain(..) {
+                        let _ = self.display_handle.destroy_framebuffer(fb);
+                        let _ = buf.destroy(&self.display_handle);
+                    }
+                    return Err(err);
+                }
+            };
             buffer.shadow_buf().fill(0);
-            let fb = display_handle.add_framebuffer(buffer.buffer(), 32, 32)?;
+            let fb = match self.display_handle.add_framebuffer(buffer.buffer(), 32, 32) {
+                Ok(fb) => fb,
+                Err(err) => {
+                    let _ = buffer.destroy(&self.display_handle);
+                    for (_c, old_fb, buf) in displays.drain(..) {
+                        let _ = self.display_handle.destroy_framebuffer(old_fb);
+                        let _ = buf.destroy(&self.display_handle);
+                    }
+                    return Err(err);
+                }
+            };
 
-            display_handle.set_crtc(
+            if let Err(err) = self.display_handle.set_crtc(
                 crtc,
                 Some(fb),
                 (0, 0),
                 &[connector_info.handle()],
                 Some(preferred_mode),
-            )?;
+            ) {
+                let _ = self.display_handle.destroy_framebuffer(fb);
+                let _ = buffer.destroy(&self.display_handle);
+                for (_c, old_fb, buf) in displays.drain(..) {
+                    let _ = self.display_handle.destroy_framebuffer(old_fb);
+                    let _ = buf.destroy(&self.display_handle);
+                }
+                return Err(err);
+            }
 
             displays.push((crtc, fb, buffer));
         }
@@ -121,10 +173,8 @@ impl V2DisplayMap {
             return Err(io::Error::other("No connected display"));
         }
 
-        Ok(Self {
-            display_handle,
-            displays,
-        })
+        self.displays = displays;
+        Ok(())
     }
 
     pub fn event_handle(&self) -> BorrowedFd<'_> {
@@ -134,6 +184,9 @@ impl V2DisplayMap {
     /// Draws on the displays through `f`, which gets the pixels (0xAARRGGBB), the stride, the
     /// width and the height, then presents the whole screen. A boot splash draws this way.
     pub fn draw(&mut self, f: impl FnOnce(&mut [u32], usize, usize, usize)) -> io::Result<()> {
+        if !self.is_attached() {
+            return Ok(());
+        }
         let damage = self.with_console_map(|map| {
             let pixels = unsafe { &mut *map.offscreen };
             f(pixels, map.stride, map.width, map.height);
@@ -201,6 +254,12 @@ impl V2DisplayMap {
         }
 
         Ok(())
+    }
+}
+
+impl Drop for V2DisplayMap {
+    fn drop(&mut self) {
+        self.suspend();
     }
 }
 
@@ -373,9 +432,12 @@ impl TextScreen {
     pub fn show(&mut self, map: Option<&mut V2DisplayMap>) {
         self.hidden = false;
         if let Some(map) = map {
+            if !map.is_attached() {
+                return;
+            }
             let damage =
                 map.with_console_map(|mut console_map| self.redraw(&mut console_map, true));
-            map.dirty_fb(damage).unwrap();
+            let _ = map.dirty_fb(damage);
         }
     }
 
@@ -441,7 +503,17 @@ impl TextScreen {
         Some(point)
     }
 
+    pub fn write_detached(&mut self, buf: &[u8], input: &mut VecDeque<u8>) {
+        self.vte_parser.advance(&mut self.term, buf);
+        self.vte_parser.stop_sync(&mut self.term);
+        input.extend(self.term_input.borrow_mut().drain(..));
+    }
+
     pub fn write(&mut self, map: &mut V2DisplayMap, buf: &[u8], input: &mut VecDeque<u8>) {
+        if !map.is_attached() {
+            self.write_detached(buf, input);
+            return;
+        }
         let damage = map.with_console_map(|mut console_map| {
             self.vte_parser.advance(&mut self.term, buf);
             self.vte_parser.stop_sync(&mut self.term); // FIXME
@@ -451,7 +523,7 @@ impl TextScreen {
             self.redraw(&mut console_map, false)
         });
         if !self.hidden {
-            map.dirty_fb(damage).unwrap();
+            let _ = map.dirty_fb(damage);
         }
     }
 
@@ -566,7 +638,10 @@ impl TextScreen {
     }
 
     pub fn handle_handoff(&mut self, map: &mut V2DisplayMap) {
-        map.with_console_map(|mut console_map| {
+        if !map.is_attached() {
+            return;
+        }
+        let damage = map.with_console_map(|mut console_map| {
             self.term.resize(TermSize::new(
                 console_map.width / self.font.width,
                 console_map.height / self.font.height,
@@ -574,6 +649,9 @@ impl TextScreen {
             self.last_cursor = Point::new(Line(0), Column(0));
             self.redraw(&mut console_map, true)
         });
+        if !self.hidden {
+            let _ = map.dirty_fb(damage);
+        }
     }
 
     pub fn handle_display_event(&mut self, map: &mut V2DisplayMap) -> io::Result<()> {
@@ -585,7 +663,9 @@ impl TextScreen {
         for event in events {
             match event {
                 RedoxDrmEvent::RedoxConnectorHotplug(event) => {
-                    self.handle_connector_hotplug(map, Some(event))?;
+                    if map.is_attached() {
+                        self.handle_connector_hotplug(map, Some(event))?;
+                    }
                 }
                 RedoxDrmEvent::Vblank(_)
                 | RedoxDrmEvent::PageFlip(_)

@@ -47,7 +47,6 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         .ok()
         .and_then(|env| Splash::from_env(&env));
     let mut bootlog = Fbbootlog::new(splash);
-    bootlog.handle_handoff(&input_handle, &event_queue);
 
     event_queue
         .subscribe(
@@ -64,6 +63,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             event::EventFlags::READ,
         )
         .expect("fbbootlogd: failed to subscribe to input events");
+
+    bootlog.handle_handoff(&input_handle, &event_queue);
 
     {
         let raw_fd: usize = std::env::var("LOG_SINK_AUTHORITY_FD")
@@ -121,6 +122,7 @@ fn daemon(daemon: daemon::Daemon) -> ! {
                         }
                     }
                 }
+                bootlog.sync_vt_active(&input_handle);
             }
             Source::DisplayHandle => {
                 bootlog.handle_display_event();
@@ -135,6 +137,8 @@ struct Fbbootlog {
     display_map: Option<V2DisplayMap>,
     text_screen: TextScreen,
     shift: bool,
+    vt_active: Option<bool>,
+    resume_failed: bool,
     /// Drawn instead of the log until a key is pressed, in a quiet boot.
     splash: Option<Splash>,
 }
@@ -153,19 +157,72 @@ impl Fbbootlog {
             display_map: None,
             text_screen,
             shift: false,
+            vt_active: None,
+            resume_failed: false,
             splash,
         }
     }
 
     fn draw_splash(&mut self) {
         if let (Some(splash), Some(map)) = (&self.splash, &mut self.display_map) {
+            if !map.is_attached() {
+                return;
+            }
             if let Err(err) = splash.draw(map) {
                 eprintln!("fbbootlogd: failed to draw the splash: {err}");
             }
         }
     }
 
+    fn sync_vt_active(&mut self, input_handle: &ConsumerHandle) {
+        let active = match input_handle.poll_vt_active() {
+            Ok(active) => active,
+            Err(err) => {
+                eprintln!("fbbootlogd: poll_vt_active failed: {err}");
+                return;
+            }
+        };
+        let changed = self.vt_active != Some(active);
+        if changed {
+            self.vt_active = Some(active);
+            self.resume_failed = false;
+            eprintln!("fbbootlogd: vt_active={active}");
+        }
+        if !active {
+            if let Some(map) = &mut self.display_map {
+                map.suspend();
+            }
+            return;
+        }
+        if self.resume_failed {
+            return;
+        }
+        let attached = match self.display_map.as_mut() {
+            Some(map) if !map.is_attached() => match map.resume() {
+                Ok(()) => {
+                    self.text_screen.handle_handoff(map);
+                    true
+                }
+                Err(err) => {
+                    self.resume_failed = true;
+                    eprintln!("fbbootlogd: resume failed (staying suspended): {err}");
+                    false
+                }
+            },
+            _ => false,
+        };
+        if attached {
+            self.draw_splash();
+        }
+    }
+
     fn handle_handoff(&mut self, input_handle: &ConsumerHandle, event_queue: &EventQueue<Source>) {
+        if let Some(old_display_map) = self.display_map.take() {
+            let _ = event_queue.unsubscribe(old_display_map.event_handle().as_raw_fd() as usize);
+            drop(old_display_map);
+        }
+        self.resume_failed = false;
+
         let new_display_handle = match input_handle.open_display() {
             Ok(display) => DrmHandle::from_file(display).unwrap(),
             Err(err) => {
@@ -174,14 +231,8 @@ impl Fbbootlog {
             }
         };
 
-        match V2DisplayMap::new(new_display_handle) {
-            Ok(mut display_map) => {
-                self.text_screen.handle_handoff(&mut display_map);
-                if let Some(old_display_map) = &self.display_map {
-                    event_queue
-                        .unsubscribe(old_display_map.event_handle().as_raw_fd() as usize)
-                        .expect("fbbootlogd: failed to unsubscribe from old drm events");
-                }
+        match V2DisplayMap::new(new_display_handle, false) {
+            Ok(display_map) => {
                 event_queue
                     .subscribe(
                         display_map.event_handle().as_raw_fd() as usize,
@@ -190,7 +241,7 @@ impl Fbbootlog {
                     )
                     .expect("fbbootlogd: failed to subscribe to drm events");
                 self.display_map = Some(display_map);
-                self.draw_splash();
+                self.sync_vt_active(input_handle);
             }
             Err(err) => {
                 eprintln!("fbbootlogd: failed to open display: {}", err);
@@ -277,6 +328,8 @@ impl Fbbootlog {
         }
         if let Some(map) = &mut self.display_map {
             self.text_screen.write(map, buf, &mut VecDeque::new());
+        } else {
+            self.text_screen.write_detached(buf, &mut VecDeque::new());
         }
     }
 }

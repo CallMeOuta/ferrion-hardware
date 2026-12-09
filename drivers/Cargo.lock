@@ -1036,7 +1036,7 @@ dependencies = [
 [[package]]
 name = "inputd"
 version = "0.1.0"
-source = "git+https://github.com/CallMeOuta/FerrionOS.git?rev=3c22d921635529dd3bb83ecbc54095cd64f3f2ad#3c22d921635529dd3bb83ecbc54095cd64f3f2ad"
+source = "git+https://github.com/CallMeOuta/FerrionOS.git?rev=fc8af87900a9388820c44cbd7aad1c5c64802062#fc8af87900a9388820c44cbd7aad1c5c64802062"
 dependencies = [
  "anyhow",
  "daemon",

@@ -88,7 +88,7 @@ audiod = { git = "https://github.com/CallMeOuta/FerrionOS.git", rev = "3c22d9216
 config = { git = "https://github.com/CallMeOuta/FerrionOS.git", rev = "3c22d921635529dd3bb83ecbc54095cd64f3f2ad" }
 daemon = { git = "https://github.com/CallMeOuta/FerrionOS.git", rev = "3c22d921635529dd3bb83ecbc54095cd64f3f2ad" }
 graphics-ipc = { git = "https://github.com/CallMeOuta/FerrionOS.git", rev = "3c22d921635529dd3bb83ecbc54095cd64f3f2ad" }
-inputd = { git = "https://github.com/CallMeOuta/FerrionOS.git", rev = "3c22d921635529dd3bb83ecbc54095cd64f3f2ad" }
+inputd = { git = "https://github.com/CallMeOuta/FerrionOS.git", rev = "fc8af87900a9388820c44cbd7aad1c5c64802062" }
 redox-ioctl = { git = "https://github.com/CallMeOuta/FerrionOS.git", rev = "3c22d921635529dd3bb83ecbc54095cd64f3f2ad" }
 scheme-utils = { git = "https://github.com/CallMeOuta/FerrionOS.git", rev = "3c22d921635529dd3bb83ecbc54095cd64f3f2ad" }
 

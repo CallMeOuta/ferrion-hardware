@@ -111,6 +111,7 @@ fn handle_event(
                     ConsumerHandleEvent::Handoff => vt.handle_handoff(event_queue),
                 }
             }
+            vt.sync_vt_active();
         }
         Source::DisplayHandle => {
             scheme.scheme_data_mut().console.handle_display_event();

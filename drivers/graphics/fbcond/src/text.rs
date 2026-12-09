@@ -17,6 +17,8 @@ pub struct TextScreen {
     map: Option<V2DisplayMap>,
     inner: console_draw::TextScreen,
     ctrl: bool,
+    vt_active: Option<bool>,
+    resume_failed: bool,
     input: VecDeque<u8>,
 }
 
@@ -31,14 +33,60 @@ impl TextScreen {
             map: None,
             inner: console_draw::TextScreen::new(font, term::Config::default()),
             ctrl: false,
+            vt_active: None,
+            resume_failed: false,
             input: VecDeque::new(),
         };
         text_screen.handle_handoff(event_queue);
         text_screen
     }
 
+    pub fn sync_vt_active(&mut self) {
+        let active = match self.input_handle.poll_vt_active() {
+            Ok(active) => active,
+            Err(err) => {
+                eprintln!("fbcond: poll_vt_active failed: {err}");
+                return;
+            }
+        };
+        let changed = self.vt_active != Some(active);
+        if changed {
+            self.vt_active = Some(active);
+            self.resume_failed = false;
+            eprintln!("fbcond: vt_active={active}");
+        }
+        if !active {
+            if let Some(map) = &mut self.map {
+                map.suspend();
+            }
+            return;
+        }
+        if self.resume_failed {
+            return;
+        }
+        if let Some(map) = &mut self.map {
+            if !map.is_attached() {
+                match map.resume() {
+                    Ok(()) => {
+                        self.inner.handle_handoff(map);
+                    }
+                    Err(err) => {
+                        self.resume_failed = true;
+                        eprintln!("fbcond: resume failed (staying suspended): {err}");
+                    }
+                }
+            }
+        }
+    }
+
     pub fn handle_handoff(&mut self, event_queue: &EventQueue<Source>) {
         log::info!("fbcond: Performing handoff");
+
+        if let Some(old_map) = self.map.take() {
+            let _ = event_queue.unsubscribe(old_map.event_handle().as_raw_fd() as usize);
+            drop(old_map);
+        }
+        self.resume_failed = false;
 
         let display_file = match self.input_handle.open_display() {
             Ok(display_file) => display_file,
@@ -51,14 +99,8 @@ impl TextScreen {
 
         log::debug!("fbcond: Opened new display");
 
-        match V2DisplayMap::new(new_display_handle) {
-            Ok(mut map) => {
-                self.inner.handle_handoff(&mut map);
-                if let Some(old_map) = &self.map {
-                    event_queue
-                        .unsubscribe(old_map.event_handle().as_raw_fd() as usize)
-                        .expect("fbcond: failed to unsubscribe from old drm events");
-                }
+        match V2DisplayMap::new(new_display_handle, false) {
+            Ok(map) => {
                 event_queue
                     .subscribe(
                         map.event_handle().as_raw_fd() as usize,
@@ -67,6 +109,7 @@ impl TextScreen {
                     )
                     .expect("fbcond: failed to subscribe to drm events");
                 self.map = Some(map);
+                self.sync_vt_active();
             }
             Err(err) => {
                 eprintln!("fbcond: failed to open display: {}", err);
@@ -185,6 +228,8 @@ impl TextScreen {
     pub fn write(&mut self, buf: &[u8]) -> Result<usize> {
         if let Some(map) = &mut self.map {
             self.inner.write(map, buf, &mut self.input);
+        } else {
+            self.inner.write_detached(buf, &mut self.input);
         }
 
         Ok(buf.len())
