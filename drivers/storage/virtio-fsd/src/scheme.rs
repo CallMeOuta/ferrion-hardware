@@ -9,7 +9,7 @@ use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt;
 use libredox::call::get_proc_credentials;
 use libredox::protocol::ProcMeta;
-use libredox::{flag, Fd};
+use libredox::{Fd, flag};
 use log::warn;
 use plain::Plain;
 use redox_scheme::scheme::{Op, SchemeAsync, SchemeState};
@@ -18,12 +18,12 @@ use redox_scheme::{
 };
 use scheme_utils::FpathWriter;
 use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
-use syscall::error::{Error, Result, EOPNOTSUPP};
+use syscall::error::{EOPNOTSUPP, Error, Result};
 use syscall::schemev2::NewFdFlags;
 use syscall::{
-    EventFlags, MapFlags, MunmapFlags, Stat, StatVfs, StdFsCallKind, StdFsCallMeta, TimeSpec,
-    EAGAIN, EBADMSG, EEXIST, EINTR, EINVAL, EISDIR, ELOOP, EPERM, EWOULDBLOCK, EXDEV, F_GETFL,
-    F_SETFL, MODE_DIR, MODE_FILE, MODE_PERM, MODE_SYMLINK,
+    EAGAIN, EBADMSG, EEXIST, EINTR, EINVAL, EISDIR, ELOOP, EPERM, EWOULDBLOCK, EXDEV, EventFlags,
+    F_GETFL, F_SETFL, MODE_DIR, MODE_FILE, MODE_PERM, MODE_SYMLINK, MapFlags, MunmapFlags, Stat,
+    StatVfs, StdFsCallKind, StdFsCallMeta, TimeSpec,
 };
 
 use crate::fuse::{Caller, FuseTransporter};
@@ -66,18 +66,10 @@ impl<T: FuseTransporter + 'static> VirtioFsScheme<T> {
             scheme_name: Rc::from(scheme_name),
             debug_scheme_name: Rc::from(debug_scheme_name),
             lock_state: Rc::new(RefCell::new(SchemeState::new())),
-            proc_creds: Rc::new({
-                let raw: usize = std::env::var("PROC_CREDS_CAP_FD")
-                    .ok()
-                    .and_then(|val| {
-                        unsafe { std::env::remove_var("PROC_CREDS_CAP_FD") };
-                        val.parse().ok()
-                    })
-                    .expect("virtio-fsd: missing PROC_CREDS_CAP_FD");
-                libredox::call::fcntl(raw, flag::F_SETFD as usize, flag::O_CLOEXEC as usize)
-                    .expect("virtio-fsd: failed to set FD_CLOEXEC on PROC_CREDS_CAP_FD");
-                Fd::new(raw)
-            }),
+            proc_creds: Rc::new(
+                Fd::open("/scheme/proc/proc-creds-capability", flag::O_RDONLY, 0)
+                    .expect("virtio-fsd: failed to open proc-creds capability"),
+            ),
         }
     }
 

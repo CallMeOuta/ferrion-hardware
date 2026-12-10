@@ -22,8 +22,6 @@ pub struct DriverConfig {
     pub device: Option<u16>,
     pub device_id_range: Option<Range<u16>>,
     pub command: Vec<String>,
-    #[serde(default)]
-    pub proc_creds_capability: bool,
 }
 
 impl DriverConfig {
