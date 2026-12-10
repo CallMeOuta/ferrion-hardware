@@ -7,6 +7,22 @@ use pcid_interface::config::Config;
 use pcid_interface::PciFunctionHandle;
 
 fn main() -> Result<()> {
+    let proc_creds_cap = std::env::var("PROC_CREDS_CAP_FD")
+        .ok()
+        .and_then(|val| {
+            std::env::remove_var("PROC_CREDS_CAP_FD");
+            val.parse::<usize>().ok()
+        })
+        .map(|fd| {
+            libredox::call::fcntl(
+                fd,
+                libredox::flag::F_SETFD as usize,
+                libredox::flag::O_CLOEXEC as usize,
+            )
+            .expect("pcid-spawner: failed to set FD_CLOEXEC on PROC_CREDS_CAP_FD");
+            fd
+        });
+
     let mut args = pico_args::Arguments::from_env();
     let initfs = args.contains("--initfs");
 
@@ -92,9 +108,32 @@ fn main() -> Result<()> {
         let channel_fd = handle.into_inner_fd();
         command.env("PCID_CLIENT_CHANNEL", channel_fd.to_string());
 
+        let child_creds_fd = if driver.proc_creds_capability {
+            match proc_creds_cap {
+                Some(cap_fd) => {
+                    let dup_fd = libredox::call::fcntl(cap_fd, libredox::flag::F_DUPFD as usize, 3)
+                        .map_err(|err| {
+                            anyhow!("pcid-spawner: failed to dup PROC_CREDS_CAP_FD: {err}")
+                        })?;
+                    command.env("PROC_CREDS_CAP_FD", dup_fd.to_string());
+                    Some(dup_fd)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         #[allow(deprecated, reason = "we can't yet move this to init")]
         daemon::Daemon::spawn(command);
+        if let Some(fd) = child_creds_fd {
+            let _ = libredox::call::close(fd);
+        }
         libredox::call::close(channel_fd as usize).unwrap();
+    }
+
+    if let Some(fd) = proc_creds_cap {
+        let _ = libredox::call::close(fd);
     }
 
     Ok(())

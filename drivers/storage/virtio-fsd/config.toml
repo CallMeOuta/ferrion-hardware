@@ -6,6 +6,7 @@ class = 0x01
 vendor = 0x1AF4
 device = 0x105A
 command = ["virtio-fsd"]
+proc_creds_capability = true
 
 # Cloud Hypervisor's non-transitional virtio-fs is class 0xFF. The device id is the same.
 [[drivers]]
@@ -14,3 +15,4 @@ class = 0xFF
 vendor = 0x1AF4
 device = 0x105A
 command = ["virtio-fsd"]
+proc_creds_capability = true
