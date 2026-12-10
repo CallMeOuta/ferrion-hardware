@@ -34,13 +34,7 @@ pub(super) fn mode_get_fb<T: GraphicsAdapter>(
     };
 
     let id = handle.alloc_buffer_id()?;
-    handle.buffers.insert(
-        id,
-        DumbEntry {
-            buffer: buffer.clone(),
-            writable: true,
-        },
-    );
+    handle.buffers.insert(id, DumbEntry::new(buffer.clone(), true));
 
     data.set_width(fb.width);
     data.set_height(fb.height);
@@ -58,8 +52,7 @@ pub(super) fn mode_add_fb<T: GraphicsAdapter>(
     mut data: redox_ioctl::drm::DrmModeFbCmd<'_>,
 ) -> Result<usize, Error> {
     let buffer = &handle
-        .buffers
-        .get(&data.handle())
+        .open_buffer(data.handle())
         .ok_or(Error::new(EINVAL))?
         .buffer;
 
@@ -186,7 +179,7 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
     let pitch = pitches[0];
     let offset = offsets[0];
 
-    let (backing, driver_data) = if let Some(entry) = handle.buffers.get(&handles[0]) {
+    let (backing, driver_data) = if let Some(entry) = handle.open_buffer(handles[0]) {
         if offset != 0 {
             return Err(Error::new(EINVAL));
         }
@@ -247,13 +240,7 @@ pub(super) fn mode_get_fb2<T: GraphicsAdapter>(
     let (id, offset, modifier) = match &fb.backing {
         FramebufferBacking::Dumb(buffer) => {
             let id = handle.alloc_buffer_id()?;
-            handle.buffers.insert(
-                id,
-                DumbEntry {
-                    buffer: buffer.clone(),
-                    writable: true,
-                },
-            );
+            handle.buffers.insert(id, DumbEntry::new(buffer.clone(), true));
             (id, 0u32, 0u64)
         }
         FramebufferBacking::Blob {

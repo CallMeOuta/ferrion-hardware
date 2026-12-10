@@ -46,9 +46,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
                 return Err(Error::new(EINVAL));
             }
             let bo_handle = data.handle();
-            if handle.buffers.remove(&bo_handle).is_some()
-                || handle.imported_blobs.remove(&bo_handle).is_some()
-            {
+            if handle.close_buffer(bo_handle) || handle.imported_blobs.remove(&bo_handle).is_some() {
                 Ok(0)
             } else {
                 Err(Error::new(EINVAL))
@@ -175,13 +173,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
             data.set_pitch(pitch);
             data.set_size(buffer.size() as u64);
 
-            handle.buffers.insert(
-                id,
-                DumbEntry {
-                    buffer: Arc::new(buffer),
-                    writable: true,
-                },
-            );
+            handle.buffers.insert(id, DumbEntry::new(Arc::new(buffer), true));
             data.set_handle(id);
             Ok(0)
         }),
@@ -192,7 +184,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
 
             let buffer_id = data.handle();
 
-            let Some(entry) = handle.buffers.get(&buffer_id) else {
+            let Some(entry) = handle.open_buffer(buffer_id) else {
                 return Err(Error::new(ENOENT));
             };
 
@@ -207,7 +199,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
             Ok(0)
         }),
         ipc::MODE_DESTROY_DUMB => ipc::DrmModeDestroyDumb::with(payload, |data| {
-            if handle.buffers.remove(&data.handle()).is_none() {
+            if !handle.close_buffer(data.handle()) {
                 return Err(Error::new(ENOENT));
             }
             Ok(0)
@@ -274,7 +266,7 @@ pub(crate) fn call_ioctl_handles<T: GraphicsAdapter>(
                     if let Some((&id, existing)) = handle
                         .buffers
                         .iter_mut()
-                        .find(|(_, entry)| Arc::ptr_eq(&entry.buffer, &drm_buffer.buffer))
+                        .find(|(_, entry)| !entry.closed && Arc::ptr_eq(&entry.buffer, &drm_buffer.buffer))
                     {
                         if drm_buffer.writable {
                             existing.writable = true;
@@ -284,10 +276,7 @@ pub(crate) fn call_ioctl_handles<T: GraphicsAdapter>(
                     let id = handle.alloc_buffer_id()?;
                     handle.buffers.insert(
                         id,
-                        DumbEntry {
-                            buffer: drm_buffer.buffer.clone(),
-                            writable: drm_buffer.writable,
-                        },
+                        DumbEntry::new(drm_buffer.buffer.clone(), drm_buffer.writable),
                     );
                     Ok(id as usize)
                 }

@@ -91,8 +91,7 @@ fn cursor_inner<T: GraphicsAdapter>(
             new_state.fb = None;
         } else {
             let buffer = &handle
-                .buffers
-                .get(&handle_id)
+                .open_buffer(handle_id)
                 .ok_or(Error::new(EINVAL))?
                 .buffer;
             let driver_data = adapter.create_framebuffer(buffer);

@@ -8,7 +8,10 @@ use drm_sys::DRM_CLIENT_NAME_MAX_LEN;
 use graphics_ipc::redox_uapi_exts::RedoxDrmEventConnectorHotplug;
 use redox_scheme::{CallerCtx, Id};
 use scheme_utils::{FpathWriter, ResourceSync};
-use syscall::{EACCES, EFAULT, EINVAL, ENOENT, ENOMEM, Error, EventFlags, MapFlags, Result};
+use syscall::{
+    EACCES, EFAULT, EINVAL, ENOENT, ENOMEM, Error, EventFlags, MapFlags, MunmapFlags, PAGE_SIZE,
+    Result,
+};
 
 use crate::blob::{ExportCounter, PRIME_WIRE_ALLOWED, PRIME_WIRE_RDWR, SharedBlob};
 use crate::buffer::{BlobBuffer, DrmBuffer};
@@ -26,6 +29,19 @@ pub const MAX_DISPLAY_BUFFERS_PER_HANDLE: usize = 4096;
 pub(crate) struct DumbEntry<T: GraphicsAdapter> {
     pub(crate) buffer: Arc<T::Buffer>,
     pub(crate) writable: bool,
+    pub(crate) mapped_pages: usize,
+    pub(crate) closed: bool,
+}
+
+impl<T: GraphicsAdapter> DumbEntry<T> {
+    pub(crate) fn new(buffer: Arc<T::Buffer>, writable: bool) -> Self {
+        Self {
+            buffer,
+            writable,
+            mapped_pages: 0,
+            closed: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -103,6 +119,29 @@ impl<T: GraphicsAdapter> DrmHandle<T> {
             }
         }
         Err(Error::new(ENOMEM))
+    }
+
+    pub(crate) fn open_buffer(&self, id: u32) -> Option<&DumbEntry<T>> {
+        self.buffers.get(&id).filter(|entry| !entry.closed)
+    }
+
+    pub(crate) fn open_buffer_mut(&mut self, id: u32) -> Option<&mut DumbEntry<T>> {
+        self.buffers.get_mut(&id).filter(|entry| !entry.closed)
+    }
+
+    pub(crate) fn close_buffer(&mut self, id: u32) -> bool {
+        let Some(entry) = self.buffers.get_mut(&id) else {
+            return false;
+        };
+        if entry.closed {
+            return false;
+        }
+        entry.closed = true;
+        if entry.mapped_pages == 0 {
+            let removed = self.buffers.remove(&id);
+            assert!(removed.is_some());
+        }
+        true
     }
 
     pub(crate) fn should_post_event(&self) -> bool {
@@ -266,26 +305,84 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
         size: usize,
         flags: MapFlags,
     ) -> syscall::Result<usize> {
-        // The offset comes from MODE_MAP_DUMB: the buffer number above MAP_FAKE_OFFSET_MULTIPLIER,
-        // the position inside that buffer below it. The mapping has to stay inside the buffer.
-        let entry = u32::try_from(offset / MAP_FAKE_OFFSET_MULTIPLIER as u64)
-            .ok()
-            .and_then(|buffer_id| self.buffers.get(&buffer_id))
-            .ok_or(Error::new(ENOENT))?;
+        if size == 0 || offset % PAGE_SIZE as u64 != 0 {
+            return Err(Error::new(EINVAL));
+        }
+        let buffer_id = u32::try_from(offset / MAP_FAKE_OFFSET_MULTIPLIER as u64)
+            .map_err(|_| Error::new(ENOENT))?;
+        let entry = self.open_buffer_mut(buffer_id).ok_or(Error::new(ENOENT))?;
         if !entry.writable && flags.contains(MapFlags::PROT_WRITE) {
             return Err(Error::new(EACCES));
         }
-        let framebuffer = &entry.buffer;
-        let offset = (offset % MAP_FAKE_OFFSET_MULTIPLIER as u64) as usize;
-        let end = offset.checked_add(size).ok_or(Error::new(EINVAL))?;
-        if size == 0 || end > framebuffer.size() {
+        let buf_size = entry.buffer.size();
+        if buf_size > MAP_FAKE_OFFSET_MULTIPLIER {
             return Err(Error::new(EINVAL));
         }
-        let ptr = T::map_dumb_buffer(&mut scheme_data.adapter, framebuffer);
-        Ok(unsafe { ptr.add(offset) } as usize)
+        assert!(buf_size <= MAP_FAKE_OFFSET_MULTIPLIER);
+        let in_buf_offset = (offset % MAP_FAKE_OFFSET_MULTIPLIER as u64) as usize;
+        let end = in_buf_offset.checked_add(size).ok_or(Error::new(EINVAL))?;
+        if end > buf_size {
+            return Err(Error::new(EINVAL));
+        }
+        let pages = size.div_ceil(PAGE_SIZE);
+        assert!(pages > 0);
+        let next_mapped = entry
+            .mapped_pages
+            .checked_add(pages)
+            .ok_or(Error::new(ENOMEM))?;
+        let ptr = T::map_dumb_buffer(&mut scheme_data.adapter, &entry.buffer);
+        entry.mapped_pages = next_mapped;
+        assert!(entry.mapped_pages >= pages);
+        Ok(unsafe { ptr.add(in_buf_offset) } as usize)
     }
 
-    fn on_close(self, scheme_data: &mut Self::SchemeData) {
+    fn munmap(
+        &mut self,
+        _scheme_data: &mut Self::SchemeData,
+        offset: u64,
+        size: usize,
+        _flags: MunmapFlags,
+    ) -> syscall::Result<()> {
+        let Some(buffer_id) = u32::try_from(offset / MAP_FAKE_OFFSET_MULTIPLIER as u64).ok() else {
+            log::warn!("driver-graphics: munmap with out-of-range buffer offset {offset:#x}");
+            return Ok(());
+        };
+        let Some(entry) = self.buffers.get_mut(&buffer_id) else {
+            log::warn!("driver-graphics: munmap for unknown buffer id {buffer_id}");
+            return Ok(());
+        };
+        let buf_size = entry.buffer.size();
+        assert!(buf_size <= MAP_FAKE_OFFSET_MULTIPLIER);
+        let max_aligned = buf_size
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Error::new(EINVAL))?;
+        let in_buf_offset = (offset % MAP_FAKE_OFFSET_MULTIPLIER as u64) as usize;
+        if size == 0
+            || in_buf_offset % PAGE_SIZE != 0
+            || in_buf_offset
+                .checked_add(size)
+                .is_none_or(|end| end > max_aligned)
+        {
+            log::warn!(
+                "driver-graphics: munmap range out of bounds for buffer {buffer_id}: offset={in_buf_offset:#x} size={size:#x} max={max_aligned:#x}"
+            );
+            return Err(Error::new(EINVAL));
+        }
+        let req_pages = size.div_ceil(PAGE_SIZE);
+        assert!(req_pages > 0);
+        let remaining = entry
+            .mapped_pages
+            .checked_sub(req_pages)
+            .expect("munmap pages exceed mapped_pages");
+        entry.mapped_pages = remaining;
+        if entry.mapped_pages == 0 && entry.closed {
+            let removed = self.buffers.remove(&buffer_id);
+            assert!(removed.is_some());
+        }
+        Ok(())
+    }
+
+    fn on_close(mut self, scheme_data: &mut Self::SchemeData) {
         if self.from_control {
             scheme_data.quota.release_control_handle(self.holder_pid);
         }
@@ -299,6 +396,7 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
             );
         }
         scheme_data.objects.remove_all_deferred();
+        self.buffers.clear();
     }
 
     fn dup(
@@ -322,7 +420,7 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
             return Err(Error::new(EINVAL));
         }
         let writable = (wire_flags & PRIME_WIRE_RDWR) != 0;
-        if let Some(entry) = self.buffers.get(&handle) {
+        if let Some(entry) = self.open_buffer(handle) {
             if writable && !entry.writable {
                 return Err(Error::new(EACCES));
             }
