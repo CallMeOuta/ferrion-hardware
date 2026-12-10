@@ -1974,16 +1974,18 @@ impl<T: FuseTransporter> Vfs<T> {
         } = dest;
 
         let src_nodeid = src_nodeid.ok_or(Error::new(ENOENT))?;
-        self.may_remove_entry(old_parent, src_nodeid, caller)
-            .await?;
-        if let Some(dest_id) = dest_nodeid {
-            self.may_remove_entry(new_parent, dest_id, caller).await?;
-        } else if new_parent != old_parent {
+        self.require_dir_write(old_parent, caller).await?;
+        if new_parent != old_parent {
             self.require_dir_write(new_parent, caller).await?;
         }
         // TODO: send FUSE_RENAME2 with the flag, so the check is atomic on the host.
         if flags & RENAME_NOREPLACE as u32 != 0 && dest_nodeid.is_some() {
             return Err(Error::new(EEXIST));
+        }
+        self.may_remove_entry(old_parent, src_nodeid, caller)
+            .await?;
+        if let Some(dest_id) = dest_nodeid {
+            self.may_remove_entry(new_parent, dest_id, caller).await?;
         }
 
         let old_cstring = cstring(old_name.as_str(), "rename: old name")?;
