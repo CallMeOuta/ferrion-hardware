@@ -43,6 +43,7 @@ pub struct KmsFramebuffer<T: GraphicsAdapter> {
     pub pixel_format: DrmFourcc,
     pub pitch: u32,
     pub backing: FramebufferBacking<T>,
+    pub writable: bool,
     pub driver_data: T::Framebuffer,
 }
 

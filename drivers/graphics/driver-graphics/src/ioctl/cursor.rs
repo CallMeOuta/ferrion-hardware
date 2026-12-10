@@ -101,6 +101,7 @@ fn cursor_inner<T: GraphicsAdapter>(
                 pixel_format: DrmFourcc::Argb8888,
                 pitch: width * 4,
                 backing: FramebufferBacking::Dumb(buffer.clone()),
+                writable: false,
                 driver_data,
             });
 

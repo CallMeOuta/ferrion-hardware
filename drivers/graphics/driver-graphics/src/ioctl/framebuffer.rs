@@ -35,7 +35,9 @@ pub(super) fn mode_get_fb<T: GraphicsAdapter>(
 
     assert!(handle.fbs.contains_key(&fb_id));
     let id = handle.alloc_buffer_id()?;
-    handle.buffers.insert(id, DumbEntry::new(buffer.clone(), true));
+    handle
+        .buffers
+        .insert(id, DumbEntry::new(buffer.clone(), fb.writable));
 
     data.set_width(fb.width);
     data.set_height(fb.height);
@@ -52,10 +54,11 @@ pub(super) fn mode_add_fb<T: GraphicsAdapter>(
     handle: &mut DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmModeFbCmd<'_>,
 ) -> Result<usize, Error> {
-    let buffer = &handle
+    let entry = handle
         .open_buffer(data.handle())
-        .ok_or(Error::new(EINVAL))?
-        .buffer;
+        .ok_or(Error::new(EINVAL))?;
+    let buffer = entry.buffer.clone();
+    let writable = entry.writable;
 
     if data.bpp() != 32 {
         return Err(Error::new(EINVAL));
@@ -66,13 +69,14 @@ pub(super) fn mode_add_fb<T: GraphicsAdapter>(
         _ => return Err(Error::new(EINVAL)),
     };
 
-    let driver_data = adapter.create_framebuffer(buffer);
+    let driver_data = adapter.create_framebuffer(&buffer);
     let fb = objects.add_framebuffer(KmsFramebuffer {
         width: data.width(),
         height: data.height(),
         pixel_format,
         pitch: data.pitch(),
-        backing: FramebufferBacking::Dumb(buffer.clone()),
+        backing: FramebufferBacking::Dumb(buffer),
+        writable,
         driver_data,
     });
     let fb_id = fb.id();
@@ -180,12 +184,16 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
     let pitch = pitches[0];
     let offset = offsets[0];
 
-    let (backing, driver_data) = if let Some(entry) = handle.open_buffer(handles[0]) {
+    let (backing, driver_data, writable) = if let Some(entry) = handle.open_buffer(handles[0]) {
         if offset != 0 {
             return Err(Error::new(EINVAL));
         }
         let driver_data = adapter.create_framebuffer(&entry.buffer);
-        (FramebufferBacking::Dumb(entry.buffer.clone()), driver_data)
+        (
+            FramebufferBacking::Dumb(entry.buffer.clone()),
+            driver_data,
+            entry.writable,
+        )
     } else if let Some(entry) = handle.imported_blobs.get(&handles[0]) {
         if !adapter.supports_blob_scanout() || !is_supported_blob_format(pixel_format) {
             return Err(Error::new(EINVAL));
@@ -211,6 +219,7 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
                 modifier: DRM_FORMAT_MOD_LINEAR,
             },
             driver_data,
+            false,
         )
     } else {
         return Err(Error::new(EINVAL));
@@ -222,6 +231,7 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
         pixel_format,
         pitch,
         backing,
+        writable,
         driver_data,
     });
     let fb_id = fb.id();
@@ -242,7 +252,9 @@ pub(super) fn mode_get_fb2<T: GraphicsAdapter>(
     let (id, offset, modifier) = match &fb.backing {
         FramebufferBacking::Dumb(buffer) => {
             let id = handle.alloc_buffer_id()?;
-            handle.buffers.insert(id, DumbEntry::new(buffer.clone(), true));
+            handle
+                .buffers
+                .insert(id, DumbEntry::new(buffer.clone(), fb.writable));
             (id, 0u32, 0u64)
         }
         FramebufferBacking::Blob {

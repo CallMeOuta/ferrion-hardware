@@ -114,6 +114,7 @@ impl Plane {
             pixel_format: DrmFourcc::Argb8888,
             pitch: stride,
             backing: FramebufferBacking::Dumb(Arc::new(buffer)),
+            writable: false,
             driver_data: (),
         }
     }
