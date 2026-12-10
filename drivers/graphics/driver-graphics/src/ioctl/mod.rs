@@ -129,7 +129,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
             ipc::DrmModeGetBlob::with(payload, |data| property::mode_get_prop_blob(objects, data))
         }
         ipc::MODE_GET_FB => ipc::DrmModeFbCmd::with(payload, |data| {
-            framebuffer::mode_get_fb(objects, handle, data)
+            framebuffer::mode_get_fb(handle, data)
         }),
         ipc::MODE_ADD_FB => ipc::DrmModeFbCmd::with(payload, |data| {
             framebuffer::mode_add_fb(adapter, objects, handle, data)
@@ -223,7 +223,7 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
             cursor::mode_cursor2(adapter, objects, active_vt, vts, handle, data)
         }),
         ipc::MODE_GET_FB2 => ipc::DrmModeFbCmd2::with(payload, |data| {
-            framebuffer::mode_get_fb2(objects, handle, data)
+            framebuffer::mode_get_fb2(handle, data)
         }),
         ipc::MODE_CLOSE_FB => {
             ipc::DrmModeClosefb::with(payload, |data| framebuffer::mode_close_fb(handle, data))

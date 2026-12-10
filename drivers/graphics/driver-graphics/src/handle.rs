@@ -121,6 +121,10 @@ impl<T: GraphicsAdapter> DrmHandle<T> {
         Err(Error::new(ENOMEM))
     }
 
+    pub(crate) fn owned_fb(&self, id: KmsObjectId) -> Result<KmsRcObjectRef<KmsFramebuffer<T>>> {
+        self.fbs.get(&id).cloned().ok_or(Error::new(ENOENT))
+    }
+
     pub(crate) fn open_buffer(&self, id: u32) -> Option<&DumbEntry<T>> {
         self.buffers.get(&id).filter(|entry| !entry.closed)
     }

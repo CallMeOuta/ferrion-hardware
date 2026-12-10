@@ -20,11 +20,11 @@ fn is_supported_blob_format(format: DrmFourcc) -> bool {
 }
 
 pub(super) fn mode_get_fb<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
     handle: &mut DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmModeFbCmd<'_>,
 ) -> Result<usize, Error> {
-    let fb = objects.get_framebuffer(KmsObjectId(data.fb_id()))?;
+    let fb_id = KmsObjectId(data.fb_id());
+    let fb = handle.owned_fb(fb_id)?;
     let buffer = fb.dumb_buffer().ok_or(Error::new(EINVAL))?;
 
     let (bpp, depth) = match fb.pixel_format {
@@ -33,6 +33,7 @@ pub(super) fn mode_get_fb<T: GraphicsAdapter>(
         _ => return Err(Error::new(EINVAL)),
     };
 
+    assert!(handle.fbs.contains_key(&fb_id));
     let id = handle.alloc_buffer_id()?;
     handle.buffers.insert(id, DumbEntry::new(buffer.clone(), true));
 
@@ -232,11 +233,12 @@ pub(super) fn mode_add_fb2<T: GraphicsAdapter>(
 }
 
 pub(super) fn mode_get_fb2<T: GraphicsAdapter>(
-    objects: &mut KmsObjects<T>,
     handle: &mut DrmHandle<T>,
     mut data: redox_ioctl::drm::DrmModeFbCmd2<'_>,
 ) -> Result<usize, Error> {
-    let fb = objects.get_framebuffer(KmsObjectId(data.fb_id()))?;
+    let fb_id = KmsObjectId(data.fb_id());
+    let fb = handle.owned_fb(fb_id)?;
+    assert!(handle.fbs.contains_key(&fb_id));
     let (id, offset, modifier) = match &fb.backing {
         FramebufferBacking::Dumb(buffer) => {
             let id = handle.alloc_buffer_id()?;
