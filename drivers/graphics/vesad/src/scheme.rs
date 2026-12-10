@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-only AND MIT
-use std::alloc::{self, Layout};
 use std::convert::TryInto;
 use std::ptr::{self, NonNull};
 
@@ -8,6 +7,8 @@ use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcState};
 use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
 use driver_graphics::kms::plane::{KmsPlane, KmsPlaneState};
 use driver_graphics::{Buffer, Damage, DumbBufferConfig, GraphicsAdapter};
+use libredox::call::MmapArgs;
+use libredox::flag::{MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use syscall::{Error, EINVAL, ENOMEM, PAGE_SIZE};
 
 #[derive(Debug)]
@@ -229,37 +230,52 @@ pub struct GraphicScreen {
     width: usize,
     height: usize,
     ptr: NonNull<[u32]>,
+    mapped_len: usize,
 }
 
 impl GraphicScreen {
     fn new(width: usize, height: usize) -> syscall::Result<GraphicScreen> {
         let len = width.checked_mul(height).ok_or(Error::new(EINVAL))?;
-        let layout = Self::layout(len).ok_or(Error::new(EINVAL))?;
-        let ptr = unsafe { alloc::alloc_zeroed(layout) };
-        let ptr = ptr::slice_from_raw_parts_mut(ptr.cast(), len);
+        let byte_len = len
+            .checked_mul(size_of::<u32>())
+            .ok_or(Error::new(EINVAL))?;
+        if byte_len == 0 {
+            return Err(Error::new(EINVAL));
+        }
+        let mapped_len = byte_len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Error::new(EINVAL))?;
+        assert!(mapped_len >= byte_len);
+        assert!(mapped_len % PAGE_SIZE == 0);
+        let raw = unsafe {
+            libredox::call::mmap(MmapArgs {
+                addr: ptr::null_mut(),
+                length: mapped_len,
+                prot: PROT_READ | PROT_WRITE,
+                flags: MAP_PRIVATE,
+                fd: !0,
+                offset: 0,
+            })
+        }
+        .map_err(|err| Error::new(err.errno()))?;
+        let ptr = ptr::slice_from_raw_parts_mut(raw.cast::<u32>(), len);
         let ptr = NonNull::new(ptr).ok_or(Error::new(ENOMEM))?;
 
-        Ok(GraphicScreen { width, height, ptr })
-    }
-
-    /// Whole pages, so that a mapping of the last page shows nothing else of the heap.
-    #[inline]
-    fn layout(len: usize) -> Option<Layout> {
-        // optimizes to an integer mul
-        Some(
-            Layout::array::<u32>(len)
-                .ok()?
-                .align_to(PAGE_SIZE)
-                .ok()?
-                .pad_to_align(),
-        )
+        Ok(GraphicScreen {
+            width,
+            height,
+            ptr,
+            mapped_len,
+        })
     }
 }
 
 impl Drop for GraphicScreen {
     fn drop(&mut self) {
-        let layout = Self::layout(self.ptr.len()).unwrap();
-        unsafe { alloc::dealloc(self.ptr.as_ptr().cast(), layout) };
+        assert!(self.mapped_len % PAGE_SIZE == 0);
+        unsafe {
+            let _ = libredox::call::munmap(self.ptr.as_ptr().cast(), self.mapped_len);
+        }
     }
 }
 
