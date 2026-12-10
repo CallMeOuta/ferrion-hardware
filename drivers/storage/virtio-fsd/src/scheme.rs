@@ -274,6 +274,7 @@ impl<T: FuseTransporter + 'static> SchemeAsync for VirtioFsScheme<T> {
         if to_be_created {
             let entry = self.vfs.entry_of_walk(&walk)?;
             if o_symlink {
+                self.vfs.require_dir_write(entry.parent, caller).await?;
                 let fd = self.vfs.pre_create_symlink(entry, caller)?;
                 return Ok(OpenResult::ThisScheme {
                     number: fd,
@@ -325,10 +326,15 @@ impl<T: FuseTransporter + 'static> SchemeAsync for VirtioFsScheme<T> {
         if is_dir && flags & syscall::O_DIRECTORY == 0 {
             return Err(Error::new(EISDIR));
         }
-        let fd = self
-            .vfs
-            .open(walk.nodeid, flags, is_dir, walk.rel_path, caller)
-            .await?;
+        let fd = if to_be_created {
+            self.vfs
+                .open_created(walk.nodeid, flags, is_dir, walk.rel_path, caller)
+                .await?
+        } else {
+            self.vfs
+                .open(walk.nodeid, flags, is_dir, walk.rel_path, caller)
+                .await?
+        };
         return Ok(OpenResult::ThisScheme {
             number: fd,
             flags: NewFdFlags::POSITIONED,

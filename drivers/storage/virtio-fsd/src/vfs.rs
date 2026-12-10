@@ -15,9 +15,9 @@ use log::warn;
 use scheme_utils::HandleMap;
 use syscall::error::{ESTALE, Error, Result};
 use syscall::{
-    EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, EPERM, MODE_DIR, MODE_FILE,
-    MODE_SYMLINK, MODE_TYPE, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK,
-    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, TimeSpec,
+    EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EPERM, MODE_DIR,
+    MODE_FILE, MODE_SYMLINK, MODE_TYPE, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL,
+    O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, TimeSpec,
 };
 
 use crate::fuse::{
@@ -42,7 +42,13 @@ const INODES_MAX_LEN: usize = 64 * 1024;
 const INODES_MAX_LEN: usize = 8;
 
 const SYMLOOP_MAX: u32 = 40;
+const MAX_PATH_COMPONENTS: usize = 256;
 const FORGET_QUEUE_MIN_CAP: usize = 1024;
+const MODE_READ: u16 = 0o4;
+const MODE_WRITE: u16 = 0o2;
+const MODE_EXEC: u16 = 0o1;
+const S_ISGID: u32 = 0o2000;
+const S_ISUID: u32 = 0o4000;
 
 const LRU_EVICT_LOG_CAP: usize = 8192;
 pub const LRU_DEBUG_EVICTED_NAME: &str = "lru_evicted";
@@ -62,7 +68,7 @@ pub struct WalkResult {
 /// rename). Pins the parent, and the target if it exists, until dropped, so a second
 /// resolve can await without them being evicted.
 pub struct Entry<'a, T: FuseTransporter> {
-    parent: NodeId,
+    pub(crate) parent: NodeId,
     name: String,
     /// `None` if the name does not exist.
     nodeid: Option<NodeId>,
@@ -117,12 +123,14 @@ enum Handle {
         fh: FileHandle,
         path: String,
         caller: Caller,
+        writable: bool,
     },
     Directory {
         nodeid: NodeId,
         fh: FileHandle,
         path: String,
         caller: Caller,
+        readable: bool,
     },
     StatOnly {
         nodeid: NodeId,
@@ -671,6 +679,70 @@ impl<T: FuseTransporter> Vfs<T> {
             .clone())
     }
 
+    async fn attr_of(&self, nodeid: NodeId, caller: Caller) -> Result<fuse_attr> {
+        let _pin = self.pin(nodeid)?;
+        {
+            let mut g = self.state.borrow_mut();
+            if let Some(inode) = g.inodes.get(&nodeid)
+                && inode.attr_valid()
+            {
+                let attr = inode.attr;
+                g.touch(nodeid);
+                return Ok(attr);
+            }
+        }
+        self.getattr_uncached(nodeid, None, caller).await
+    }
+
+    async fn require_perm(
+        &self,
+        nodeid: NodeId,
+        caller: Caller,
+        op: u16,
+    ) -> Result<Option<fuse_attr>> {
+        if caller.uid == 0 {
+            return Ok(None);
+        }
+        let attr = self.attr_of(nodeid, caller).await?;
+        if !has_permission(&attr, caller, op) {
+            return Err(Error::new(EACCES));
+        }
+        Ok(Some(attr))
+    }
+
+    pub(crate) async fn require_dir_write(
+        &self,
+        parent: NodeId,
+        caller: Caller,
+    ) -> Result<Option<fuse_attr>> {
+        self.require_perm(parent, caller, MODE_WRITE | MODE_EXEC)
+            .await
+    }
+
+    async fn require_owner(&self, nodeid: NodeId, caller: Caller) -> Result<fuse_attr> {
+        let attr = self.attr_of(nodeid, caller).await?;
+        if !is_owner_or_root(&attr, caller) {
+            return Err(Error::new(EPERM));
+        }
+        Ok(attr)
+    }
+
+    async fn may_remove_entry(&self, parent: NodeId, target: NodeId, caller: Caller) -> Result<()> {
+        self.require_dir_write(parent, caller).await?;
+        if caller.uid == 0 {
+            return Ok(());
+        }
+        let target_attr = self.attr_of(target, caller).await?;
+        if (target_attr.mode & u32::from(MODE_TYPE)) == u32::from(MODE_DIR) {
+            if !has_permission(&target_attr, caller, MODE_WRITE) {
+                return Err(Error::new(EACCES));
+            }
+        } else if !is_owner_or_root(&target_attr, caller) {
+            return Err(Error::new(EPERM));
+        }
+        Ok(())
+    }
+
     async fn rollback_entry(&self, parent: NodeId, name: CString, is_dir: bool, caller: Caller) {
         let opcode = if is_dir { "FUSE_RMDIR" } else { "FUSE_UNLINK" };
         if let Err(err) = self.fuse.rm(parent, name, is_dir, caller).await {
@@ -762,6 +834,7 @@ impl<T: FuseTransporter> Vfs<T> {
         }
         let parent = entry.parent;
         let name = entry.name.as_str();
+        self.require_dir_write(parent, caller).await?;
 
         let name_cstring = cstring(name, "mkdir: dir name")?;
 
@@ -802,6 +875,7 @@ impl<T: FuseTransporter> Vfs<T> {
         }
         let parent_nodeid = entry.parent;
         let name = entry.name.as_str();
+        self.require_dir_write(parent_nodeid, caller).await?;
 
         let fuse_flags = fuse_open_flags(flags, false, true)?;
 
@@ -854,9 +928,53 @@ impl<T: FuseTransporter> Vfs<T> {
         path: Vec<String>,
         caller: Caller,
     ) -> Result<usize> {
+        self.open_inner(nodeid, flags, is_dir, path, caller, true)
+            .await
+    }
+
+    pub(crate) async fn open_created(
+        &self,
+        nodeid: NodeId,
+        flags: usize,
+        is_dir: bool,
+        path: Vec<String>,
+        caller: Caller,
+    ) -> Result<usize> {
+        self.open_inner(nodeid, flags, is_dir, path, caller, false)
+            .await
+    }
+
+    async fn open_inner(
+        &self,
+        nodeid: NodeId,
+        flags: usize,
+        is_dir: bool,
+        path: Vec<String>,
+        caller: Caller,
+        check_perms: bool,
+    ) -> Result<usize> {
         let _pin = self.pin(nodeid)?;
         let opcode = if is_dir { "FUSE_OPENDIR" } else { "FUSE_OPEN" };
         let mut open_flags = fuse_open_flags(flags, is_dir, false)?;
+        if check_perms {
+            let accmode = flags & O_ACCMODE;
+            let mut needed = 0u16;
+            if is_dir {
+                if accmode == O_RDONLY {
+                    needed |= MODE_READ;
+                }
+            } else {
+                if accmode == O_RDONLY || accmode == O_RDWR {
+                    needed |= MODE_READ;
+                }
+                if accmode == O_WRONLY || accmode == O_RDWR || flags & O_TRUNC != 0 {
+                    needed |= MODE_WRITE;
+                }
+            }
+            if needed != 0 {
+                self.require_perm(nodeid, caller, needed).await?;
+            }
+        }
         let trunc = !is_dir && open_flags & linux_abi::O_TRUNC != 0;
         let atomic_trunc = self.fuse.capable(FUSE_ATOMIC_O_TRUNC);
         if trunc && !atomic_trunc {
@@ -870,6 +988,8 @@ impl<T: FuseTransporter> Vfs<T> {
             .map_err(|e| e.into_syscall(opcode))?;
 
         let fh = payload.fh;
+        let readable = flags & O_ACCMODE == O_RDONLY;
+        let writable = matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR);
 
         let handle = if is_dir {
             Handle::Directory {
@@ -877,6 +997,7 @@ impl<T: FuseTransporter> Vfs<T> {
                 fh,
                 path: path.join("/"),
                 caller,
+                readable,
             }
         } else {
             Handle::File {
@@ -884,6 +1005,7 @@ impl<T: FuseTransporter> Vfs<T> {
                 fh,
                 path: path.join("/"),
                 caller,
+                writable,
             }
         };
 
@@ -899,7 +1021,7 @@ impl<T: FuseTransporter> Vfs<T> {
         };
 
         if trunc && !atomic_trunc {
-            if let Err(err) = self.ftruncate(fd, 0).await {
+            if let Err(err) = self.truncate_node(nodeid, fh, caller, 0).await {
                 self.close(fd).await;
                 return Err(err);
             }
@@ -1168,6 +1290,7 @@ impl<T: FuseTransporter> Vfs<T> {
                 let target_cstring = cstring(target.as_str(), "write symlink: target")?;
 
                 let _parent_pin = self.pin(parent_nodeid)?;
+                self.require_dir_write(parent_nodeid, caller).await?;
 
                 let payload = self
                     .fuse
@@ -1246,17 +1369,34 @@ impl<T: FuseTransporter> Vfs<T> {
     }
 
     pub async fn ftruncate(&self, fd: usize, len: u64) -> Result<()> {
-        let (nodeid, fh, caller) = {
+        let (nodeid, fh, caller, writable) = {
             let g = self.state.borrow();
             match g.handles.get(fd)? {
                 Handle::File {
-                    nodeid, fh, caller, ..
-                } => (*nodeid, *fh, *caller),
+                    nodeid,
+                    fh,
+                    caller,
+                    writable,
+                    ..
+                } => (*nodeid, *fh, *caller, *writable),
                 Handle::Directory { .. } => return Err(Error::new(EISDIR)),
                 _ => return Err(Error::new(EBADF)),
             }
         };
+        if !writable {
+            return Err(Error::new(EBADF));
+        }
 
+        self.truncate_node(nodeid, fh, caller, len).await
+    }
+
+    async fn truncate_node(
+        &self,
+        nodeid: NodeId,
+        fh: FileHandle,
+        caller: Caller,
+        len: u64,
+    ) -> Result<()> {
         let mut fuse_in = fuse_setattr_in {
             size: len,
             ..Default::default()
@@ -1277,6 +1417,9 @@ impl<T: FuseTransporter> Vfs<T> {
             let handle = g.handles.get(fd)?;
             (handle.nodeid()?, handle.fh())
         };
+        if caller.uid != 0 {
+            self.require_owner(nodeid, caller).await?;
+        }
 
         let mut fuse_in = fuse_setattr_in::default();
         apply_timespec(&mut fuse_in, atime, true)?;
@@ -1293,7 +1436,7 @@ impl<T: FuseTransporter> Vfs<T> {
     }
 
     pub async fn fchmod(&self, fd: usize, new_mode: u16, caller: Caller) -> Result<()> {
-        let (nodeid, fh, type_bits) = {
+        let (nodeid, fh, cached_type_bits) = {
             let g = self.state.borrow();
             let handle = g.handles.get(fd)?;
             let (nodeid, fh) = (handle.nodeid()?, handle.fh());
@@ -1304,9 +1447,19 @@ impl<T: FuseTransporter> Vfs<T> {
                 .unwrap_or(0);
             (nodeid, fh, type_bits)
         };
+        let mut mode = u32::from(new_mode) & 0o7777;
+        let type_bits = if caller.uid != 0 {
+            let attr = self.require_owner(nodeid, caller).await?;
+            if attr.gid != caller.gid {
+                mode &= !S_ISGID;
+            }
+            attr.mode & u32::from(MODE_TYPE)
+        } else {
+            cached_type_bits
+        };
 
         let mut fuse_in = fuse_setattr_in {
-            mode: (u32::from(new_mode) & 0o7777) | type_bits,
+            mode: mode | type_bits,
             ..Default::default()
         };
         fuse_in.valid = FATTR_MODE;
@@ -1326,17 +1479,45 @@ impl<T: FuseTransporter> Vfs<T> {
         };
 
         let mut fuse_in = fuse_setattr_in::default();
-        // POSIX: uid/gid -1 (here u32::MAX) means "leave this id alone".
-        if uid != u32::MAX {
-            fuse_in.valid |= FATTR_UID;
-            fuse_in.uid = uid;
-        }
-        if gid != u32::MAX {
-            fuse_in.valid |= FATTR_GID;
-            fuse_in.gid = gid;
-        }
-        if fuse_in.valid == 0 {
-            return Ok(());
+        if caller.uid != 0 {
+            let attr = self.require_owner(nodeid, caller).await?;
+            if uid != u32::MAX && uid != attr.uid {
+                return Err(Error::new(EPERM));
+            }
+            if gid != u32::MAX && gid != attr.gid && gid != caller.gid {
+                return Err(Error::new(EPERM));
+            }
+            let uid_changed = uid != u32::MAX && uid != attr.uid;
+            let gid_changed = gid != u32::MAX && gid != attr.gid;
+            if !uid_changed && !gid_changed {
+                return Ok(());
+            }
+            if uid_changed {
+                fuse_in.valid |= FATTR_UID;
+                fuse_in.uid = uid;
+            }
+            if gid_changed {
+                fuse_in.valid |= FATTR_GID;
+                fuse_in.gid = gid;
+            }
+            if (attr.mode & u32::from(MODE_TYPE)) != u32::from(MODE_DIR)
+                && (attr.mode & (S_ISUID | S_ISGID)) != 0
+            {
+                fuse_in.valid |= FATTR_MODE;
+                fuse_in.mode = attr.mode & !(S_ISUID | S_ISGID);
+            }
+        } else {
+            if uid != u32::MAX {
+                fuse_in.valid |= FATTR_UID;
+                fuse_in.uid = uid;
+            }
+            if gid != u32::MAX {
+                fuse_in.valid |= FATTR_GID;
+                fuse_in.gid = gid;
+            }
+            if fuse_in.valid == 0 {
+                return Ok(());
+            }
         }
         if let Some(fh) = fh {
             fuse_in.valid |= FATTR_FH;
@@ -1512,6 +1693,9 @@ impl<T: FuseTransporter> Vfs<T> {
 
         let mut _cur_pin = self.pin(walk.nodeid)?;
         let path_parts: Vec<&str> = path_components(path);
+        if path_parts.len() > MAX_PATH_COMPONENTS {
+            return Err(Error::new(ENAMETOOLONG));
+        }
 
         if path.is_empty() || path == "/" {
             return Ok(walk);
@@ -1528,6 +1712,8 @@ impl<T: FuseTransporter> Vfs<T> {
                 walk.parent_nodeid = None;
                 continue;
             }
+
+            self.require_perm(walk.nodeid, caller, MODE_EXEC).await?;
 
             if name == ".." {
                 (walk.nodeid, walk.node_mode) = self.state.borrow_mut().parent_of(walk.nodeid)?;
@@ -1595,6 +1781,9 @@ impl<T: FuseTransporter> Vfs<T> {
 
         let mut _cur_pin = self.pin(walk.nodeid)?;
         let path_parts: Vec<&str> = path_components(path);
+        if path_parts.len() > MAX_PATH_COMPONENTS {
+            return Err(Error::new(ENAMETOOLONG));
+        }
 
         if path.is_empty() || path == "/" {
             return Ok(walk);
@@ -1609,6 +1798,8 @@ impl<T: FuseTransporter> Vfs<T> {
                 walk.parent_nodeid = None;
                 continue;
             }
+
+            self.require_perm(walk.nodeid, caller, MODE_EXEC).await?;
 
             if name == ".." {
                 (walk.nodeid, walk.node_mode) = self.state.borrow_mut().parent_of(walk.nodeid)?;
@@ -1636,12 +1827,16 @@ impl<T: FuseTransporter> Vfs<T> {
     }
 
     pub async fn readdir(&self, fd: usize, offset: u64) -> Result<FuseReaddirOut> {
-        let (nodeid, fh, caller) = {
+        let (nodeid, fh, caller, readable) = {
             let g = self.state.borrow();
             match g.handles.get(fd)? {
                 Handle::Directory {
-                    nodeid, fh, caller, ..
-                } => (*nodeid, *fh, *caller),
+                    nodeid,
+                    fh,
+                    caller,
+                    readable,
+                    ..
+                } => (*nodeid, *fh, *caller, *readable),
                 Handle::File { .. } => return Err(Error::new(ENOTDIR)),
                 _ => {
                     warn!("virtio-fsd: readdir: invalid fd '{fd}'");
@@ -1649,6 +1844,9 @@ impl<T: FuseTransporter> Vfs<T> {
                 }
             }
         };
+        if !readable {
+            return Err(Error::new(EBADF));
+        }
 
         let _pin = self.pin(nodeid)?;
         self.fuse
@@ -1726,6 +1924,7 @@ impl<T: FuseTransporter> Vfs<T> {
             ..
         } = entry;
         let nodeid = nodeid.ok_or(Error::new(ENOENT))?;
+        self.may_remove_entry(parent, nodeid, caller).await?;
 
         let name_cstring = cstring(&name, "rm: file name")?;
 
@@ -1775,6 +1974,13 @@ impl<T: FuseTransporter> Vfs<T> {
         } = dest;
 
         let src_nodeid = src_nodeid.ok_or(Error::new(ENOENT))?;
+        self.may_remove_entry(old_parent, src_nodeid, caller)
+            .await?;
+        if let Some(dest_id) = dest_nodeid {
+            self.may_remove_entry(new_parent, dest_id, caller).await?;
+        } else if new_parent != old_parent {
+            self.require_dir_write(new_parent, caller).await?;
+        }
         // TODO: send FUSE_RENAME2 with the flag, so the check is atomic on the host.
         if flags & RENAME_NOREPLACE as u32 != 0 && dest_nodeid.is_some() {
             return Err(Error::new(EEXIST));
@@ -1858,6 +2064,15 @@ impl<T: FuseTransporter> Vfs<T> {
         }
         let new_parent = dest.parent;
         let new_name = dest.name.as_str();
+        self.require_dir_write(new_parent, caller).await?;
+        if caller.uid != 0 {
+            let src_attr = self.attr_of(src_nodeid, caller).await?;
+            if !is_owner_or_root(&src_attr, caller)
+                && !has_permission(&src_attr, caller, MODE_READ | MODE_WRITE)
+            {
+                return Err(Error::new(EACCES));
+            }
+        }
 
         let name_cstring = cstring(new_name, "link: new name")?;
 
@@ -1963,6 +2178,25 @@ impl<T: FuseTransporter> Vfs<T> {
 }
 
 // Helpers
+
+fn has_permission(attr: &fuse_attr, caller: Caller, op: u16) -> bool {
+    if caller.uid == 0 {
+        return true;
+    }
+    let mode = attr.mode as u16;
+    let perm = if attr.uid == caller.uid {
+        (mode >> 6) & 0o7
+    } else if attr.gid == caller.gid {
+        (mode >> 3) & 0o7
+    } else {
+        mode & 0o7
+    };
+    (perm & op) == op
+}
+
+fn is_owner_or_root(attr: &fuse_attr, caller: Caller) -> bool {
+    caller.uid == 0 || attr.uid == caller.uid
+}
 
 fn cstring(name: &str, what: &str) -> Result<CString> {
     CString::new(name).map_err(|_| {
