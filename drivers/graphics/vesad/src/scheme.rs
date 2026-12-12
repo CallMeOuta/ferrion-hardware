@@ -281,7 +281,7 @@ impl Drop for GraphicScreen {
 
 impl Buffer for GraphicScreen {
     fn size(&self) -> usize {
-        self.width * self.height * 4
+        self.mapped_len
     }
 }
 
