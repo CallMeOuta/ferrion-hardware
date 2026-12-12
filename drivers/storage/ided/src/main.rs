@@ -250,9 +250,6 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
                 .expect("ided: failed to read irq file")
                 >= irq.len()
             {
-                let _chan = chans[0].lock().unwrap();
-                //TODO: check chan for irq
-
                 primary_irq_file
                     .write(&irq)
                     .expect("ided: failed to write irq file");
@@ -266,9 +263,6 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
                 .expect("ided: failed to read irq file")
                 >= irq.len()
             {
-                let _chan = chans[1].lock().unwrap();
-                //TODO: check chan for irq
-
                 secondary_irq_file
                     .write(&irq)
                     .expect("ided: failed to write irq file");
