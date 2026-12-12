@@ -64,8 +64,6 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         )
         .expect("fbbootlogd: failed to subscribe to input events");
 
-    bootlog.handle_handoff(&input_handle, &event_queue);
-
     {
         let raw_fd: usize = std::env::var("LOG_SINK_AUTHORITY_FD")
             .expect("fbbootlogd: LOG_SINK_AUTHORITY_FD missing")
@@ -91,6 +89,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     let _ = daemon.ready();
 
     libredox::call::setrens(0, 0).expect("fbbootlogd: failed to enter null namespace");
+
+    bootlog.handle_handoff(&input_handle, &event_queue);
 
     for event in event_queue.iter() {
         match event.expect("fbbootlogd: failed to get event").user_data {
