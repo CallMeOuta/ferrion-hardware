@@ -3,11 +3,12 @@
 #![feature(non_exhaustive_omitted_patterns_lint)]
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use log::{debug, info, trace, warn};
 use pci_types::capability::PciCapability;
 use pci_types::{
-    Bar as TyBar, CommandRegister, EndpointHeader, HeaderType, PciAddress,
+    Bar as TyBar, CommandRegister, ConfigRegionAccess, EndpointHeader, HeaderType, PciAddress,
     PciHeader as TyPciHeader, PciPciBridgeHeader,
 };
 use pcid_interface::{FullDeviceId, LegacyInterruptLine, PciBar, PciFunction, PciRom};
@@ -20,12 +21,20 @@ mod cfg_access;
 mod driver_handler;
 mod scheme;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FunctionState {
+    Available,
+    Claimed,
+    Enabled,
+    Unavailable,
+}
+
 pub struct Func {
     inner: PciFunction,
 
     capabilities: Vec<PciCapability>,
     endpoint_header: EndpointHeader,
-    enabled: bool,
+    state: FunctionState,
 }
 
 fn handle_parsed_header(
@@ -144,25 +153,13 @@ fn handle_parsed_header(
 
         capabilities,
         endpoint_header,
-        enabled: false,
+        state: FunctionState::Available,
     };
 
     tree.insert(func.inner.addr, func);
 }
 
-fn enable_function(
-    pcie: &Pcie,
-    endpoint_header: &mut EndpointHeader,
-    capabilities: &mut [PciCapability],
-) -> Option<LegacyInterruptLine> {
-    // Enable bus mastering, memory space, and I/O space
-    endpoint_header.update_command(pcie, |cmd| {
-        cmd | CommandRegister::BUS_MASTER_ENABLE
-            | CommandRegister::MEMORY_ENABLE
-            | CommandRegister::IO_ENABLE
-    });
-
-    // Disable MSI and MSI-X in case a previous driver instance enabled them.
+fn disable_message_interrupts(pcie: &impl ConfigRegionAccess, capabilities: &mut [PciCapability]) {
     for capability in capabilities {
         match capability {
             PciCapability::Msi(capability) => {
@@ -174,6 +171,67 @@ fn enable_function(
             _ => {}
         }
     }
+}
+
+fn disable_function(
+    pcie: &impl ConfigRegionAccess,
+    endpoint_header: &mut EndpointHeader,
+    capabilities: &mut [PciCapability],
+) -> Result<(), &'static str> {
+    const DEVICE_CONTROL_STATUS: u16 = 0x08;
+    const TRANSACTIONS_PENDING: u32 = 1 << 21;
+    const MAX_TP_POLLS: usize = 100;
+    const TP_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+    endpoint_header.update_command(pcie, |mut command| {
+        command.remove(CommandRegister::BUS_MASTER_ENABLE);
+        command.insert(CommandRegister::INTERRUPT_DISABLE);
+        command
+    });
+    disable_message_interrupts(pcie, capabilities);
+
+    if let Some(cap) = capabilities.iter().find_map(|capability| match capability {
+        PciCapability::PciExpress(cap) => Some(cap),
+        _ => None,
+    }) {
+        for poll in 1..=MAX_TP_POLLS {
+            let status = unsafe { pcie.read(cap.address, cap.offset + DEVICE_CONTROL_STATUS) };
+            if status & TRANSACTIONS_PENDING == 0 {
+                break;
+            }
+            if poll == MAX_TP_POLLS {
+                return Err("PCIe transactions remain pending");
+            }
+            std::thread::sleep(TP_POLL_INTERVAL);
+        }
+    }
+    let command = endpoint_header.command(pcie);
+    if command.contains(CommandRegister::BUS_MASTER_ENABLE) {
+        return Err("bus mastering remains enabled");
+    }
+    for capability in capabilities {
+        match capability {
+            PciCapability::Msi(msi) if msi.is_enabled(pcie) => return Err("MSI remains enabled"),
+            PciCapability::MsiX(msix) if msix.enabled(pcie) => return Err("MSI-X remains enabled"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn enable_function(
+    pcie: &Pcie,
+    endpoint_header: &mut EndpointHeader,
+    capabilities: &mut [PciCapability],
+) -> Option<LegacyInterruptLine> {
+    disable_message_interrupts(pcie, capabilities);
+    endpoint_header.update_command(pcie, |mut command| {
+        command.remove(CommandRegister::INTERRUPT_DISABLE);
+        command
+            | CommandRegister::BUS_MASTER_ENABLE
+            | CommandRegister::MEMORY_ENABLE
+            | CommandRegister::IO_ENABLE
+    });
 
     // Set IRQ line to 9 if not set
     let mut irq = 0xFF;
@@ -238,6 +296,11 @@ fn main() {
 }
 
 fn daemon(daemon: daemon::Daemon) -> ! {
+    const SCHEME_SOCKET_CALL_CLOSE_ACK: u64 = 1;
+    let cap = common::take_dma_quarantine_cap();
+    let socket = redox_scheme::Socket::create_inner(cap.raw(), false)
+        .expect("failed to open PCI scheme socket");
+    drop(cap);
     common::setup_logging(
         "bus",
         "pci",
@@ -250,9 +313,16 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     info!("PCI SG-BS:DV.F VEND:DEVI CL.SC.IN.RV");
 
-    let mut scheme = scheme::PciScheme::new(pcie);
-    let socket = redox_scheme::Socket::create().expect("failed to open pci scheme socket");
-    let handler = Blocking::new(Box::new(socket), 16);
+    let acknowledge = |id: usize| -> syscall::Result<()> {
+        socket.inner().call_wo(
+            &[],
+            syscall::CallFlags::empty(),
+            &[SCHEME_SOCKET_CALL_CLOSE_ACK, id as u64],
+        )?;
+        Ok(())
+    };
+    let mut scheme = scheme::PciScheme::new(pcie, &acknowledge);
+    let handler = Blocking::new(&socket, 16);
 
     {
         match libredox::Fd::open("/scheme/acpi/register_pci", libredox::flag::O_WRONLY, 0) {
@@ -308,8 +378,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
     register_sync_scheme(handler.socket(), "pci", &mut scheme)
         .expect("failed to register pci scheme to namespace");
 
-    let _ = daemon.ready();
     libredox::call::setrens(0, 0).expect("pcid: failed to enter null namespace");
+    daemon.ready();
 
     handler
         .process_requests_blocking(scheme)

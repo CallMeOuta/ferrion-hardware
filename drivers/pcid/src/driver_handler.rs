@@ -6,7 +6,8 @@ use pcid_interface::PciFunction;
 use crate::cfg_access::Pcie;
 
 pub struct DriverHandler<'a> {
-    func: PciFunction,
+    func: &'a mut PciFunction,
+    state: &'a mut crate::FunctionState,
     endpoint_header: &'a mut EndpointHeader,
     capabilities: &'a mut [PciCapability],
 
@@ -14,18 +15,23 @@ pub struct DriverHandler<'a> {
 }
 
 impl<'a> DriverHandler<'a> {
-    pub fn new(
-        func: PciFunction,
-        endpoint_header: &'a mut EndpointHeader,
-        capabilities: &'a mut [PciCapability],
-        pcie: &'a Pcie,
-    ) -> Self {
+    pub fn new(func: &'a mut crate::Func, pcie: &'a Pcie) -> Self {
         DriverHandler {
-            func,
-            endpoint_header,
-            capabilities,
+            func: &mut func.inner,
+            state: &mut func.state,
+            endpoint_header: &mut func.endpoint_header,
+            capabilities: &mut func.capabilities,
             pcie,
         }
+    }
+
+    fn enable(&mut self) {
+        if *self.state == crate::FunctionState::Claimed {
+            self.func.legacy_interrupt_line =
+                crate::enable_function(self.pcie, self.endpoint_header, self.capabilities);
+            *self.state = crate::FunctionState::Enabled;
+        }
+        assert_eq!(*self.state, crate::FunctionState::Enabled);
     }
 
     pub fn respond(
@@ -37,12 +43,7 @@ impl<'a> DriverHandler<'a> {
         #[forbid(non_exhaustive_omitted_patterns)]
         match request {
             PcidClientRequest::EnableDevice => {
-                self.func.legacy_interrupt_line = crate::enable_function(
-                    &self.pcie,
-                    &mut self.endpoint_header,
-                    &mut self.capabilities,
-                );
-
+                self.enable();
                 PcidClientResponse::EnabledDevice
             }
             PcidClientRequest::RequestVendorCapabilities => PcidClientResponse::VendorCapabilities(
@@ -57,7 +58,7 @@ impl<'a> DriverHandler<'a> {
                     .collect::<Vec<_>>(),
             ),
             PcidClientRequest::RequestConfig => {
-                PcidClientResponse::Config(SubdriverArguments { func: self.func })
+                PcidClientResponse::Config(SubdriverArguments { func: *self.func })
             }
             PcidClientRequest::RequestFeatures => PcidClientResponse::AllFeatures(
                 self.capabilities
@@ -274,6 +275,7 @@ impl<'a> DriverHandler<'a> {
                 return PcidClientResponse::ReadConfig(value);
             }
             PcidClientRequest::WriteConfig(offset, value) => {
+                self.enable();
                 unsafe {
                     self.pcie.write(self.func.addr, offset, value);
                 }

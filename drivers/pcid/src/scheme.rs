@@ -14,9 +14,11 @@ use syscall::schemev2::NewFdFlags;
 use syscall::{MapFlags, ENOLCK};
 
 use crate::cfg_access::Pcie;
+use crate::FunctionState;
 
-pub struct PciScheme {
+pub struct PciScheme<'a> {
     handles: HandleMap<HandleWrapper>,
+    acknowledge: &'a dyn Fn(usize) -> Result<()>,
     pub pcie: Pcie,
     pub tree: BTreeMap<PciAddress, crate::Func>,
 }
@@ -53,8 +55,9 @@ enum ChannelState {
 }
 
 const DEVICE_CONTENTS: &[&str] = &["channel"];
+const DMA_QUARANTINE: NewFdFlags = NewFdFlags::from_bits_retain(1 << 1);
 
-impl PciScheme {
+impl PciScheme<'_> {
     pub fn access(&mut self) -> usize {
         self.handles.insert(HandleWrapper {
             inner: Handle::Access,
@@ -63,7 +66,7 @@ impl PciScheme {
     }
 }
 
-impl SchemeSync for PciScheme {
+impl SchemeSync for PciScheme<'_> {
     fn scheme_root(&mut self) -> Result<usize> {
         Ok(self.handles.insert(HandleWrapper {
             inner: Handle::SchemeRoot,
@@ -119,6 +122,15 @@ impl SchemeSync for PciScheme {
         if ctx.uid != 0 && handle.requires_root() && !stat {
             return Err(Error::new(EACCES));
         }
+        let mut fd_flags = NewFdFlags::POSITIONED;
+        if let (false, Handle::Channel { addr, .. }) = (stat, &handle) {
+            let func = self.tree.get_mut(addr).ok_or(Error::new(ENOENT))?;
+            if func.state != FunctionState::Available {
+                return Err(Error::new(ENOLCK));
+            }
+            func.state = FunctionState::Claimed;
+            fd_flags.insert(DMA_QUARANTINE);
+        }
 
         let id = self.handles.insert(HandleWrapper {
             inner: handle,
@@ -126,7 +138,7 @@ impl SchemeSync for PciScheme {
         });
         Ok(OpenResult::ThisScheme {
             number: id,
-            flags: NewFdFlags::POSITIONED,
+            flags: fd_flags,
         })
     }
     fn fstat(&mut self, id: usize, stat: &mut syscall::Stat, _ctx: &CallerCtx) -> Result<()> {
@@ -325,6 +337,10 @@ impl SchemeSync for PciScheme {
         let Handle::Channel { addr, st: _ } = handle.inner else {
             return Err(Error::new(EBADF));
         };
+        let func = self.tree.get(&addr).ok_or(Error::new(ENOENT))?;
+        if func.state != FunctionState::Enabled {
+            return Err(Error::new(EACCES));
+        }
 
         let bir = (offset >> (64 - 3)) as u8;
         // FIXME check consistent mapping type between mmap calls
@@ -338,7 +354,7 @@ impl SchemeSync for PciScheme {
         };
 
         let (bar, bar_size) = {
-            match self.tree[&addr].inner.bars[bir as usize] {
+            match func.inner.bars[bir as usize] {
                 PciBar::Memory32 { addr, size } => (addr as usize, size as usize),
                 PciBar::Memory64 { addr, size } => (
                     addr.try_into()
@@ -356,34 +372,54 @@ impl SchemeSync for PciScheme {
     }
 
     fn on_close(&mut self, id: usize) {
-        match self.handles.remove(id) {
-            Some(HandleWrapper {
-                inner: Handle::Channel { addr, .. },
-                ..
-            }) => {
-                log::trace!("TODO: Support disabling device (called on {})", addr);
-                if let Some(func) = self.tree.get_mut(&addr) {
-                    func.enabled = false;
-                }
+        let Some(HandleWrapper {
+            inner: Handle::Channel { addr, .. },
+            stat: false,
+        }) = self.handles.remove(id)
+        else {
+            return;
+        };
+        let func = self
+            .tree
+            .get_mut(&addr)
+            .expect("missing claimed PCI function");
+        if func.state == FunctionState::Enabled {
+            if let Err(reason) = crate::disable_function(
+                &self.pcie,
+                &mut func.endpoint_header,
+                &mut func.capabilities,
+            ) {
+                func.state = FunctionState::Unavailable;
+                log::error!("pcid: failed to disable {addr}: {reason}");
+                return;
             }
-            _ => {}
+            func.inner.legacy_interrupt_line = None;
+        } else {
+            assert_eq!(func.state, FunctionState::Claimed);
         }
+        if let Err(err) = (self.acknowledge)(id) {
+            func.state = FunctionState::Unavailable;
+            log::error!("pcid: failed to acknowledge close of {addr}: {err}");
+            return;
+        }
+        func.state = FunctionState::Available;
     }
 }
 
-impl PciScheme {
-    pub fn new(pcie: Pcie) -> Self {
+impl<'a> PciScheme<'a> {
+    pub fn new(pcie: Pcie, acknowledge: &'a dyn Fn(usize) -> Result<()>) -> Self {
         Self {
             handles: HandleMap::new(),
+            acknowledge,
             pcie,
             tree: BTreeMap::new(),
         }
     }
-    fn parse_after_pci_addr(&mut self, addr: PciAddress, after: &str) -> Result<Handle> {
+    fn parse_after_pci_addr(&self, addr: PciAddress, after: &str) -> Result<Handle> {
         if after.chars().next().map_or(false, |c| c != '/') {
             return Err(Error::new(ENOENT));
         }
-        let func = self.tree.get_mut(&addr).ok_or(Error::new(ENOENT))?;
+        self.tree.get(&addr).ok_or(Error::new(ENOENT))?;
 
         Ok(if after.is_empty() {
             Handle::Device
@@ -391,21 +427,10 @@ impl PciScheme {
             let path = &after[1..];
 
             match path {
-                "channel" => {
-                    if func.enabled {
-                        return Err(Error::new(ENOLCK));
-                    }
-                    func.inner.legacy_interrupt_line = crate::enable_function(
-                        &self.pcie,
-                        &mut func.endpoint_header,
-                        &mut func.capabilities,
-                    );
-                    func.enabled = true;
-                    Handle::Channel {
-                        addr,
-                        st: ChannelState::AwaitingData,
-                    }
-                }
+                "channel" => Handle::Channel {
+                    addr,
+                    st: ChannelState::AwaitingData,
+                },
                 _ => return Err(Error::new(ENOENT)),
             }
         })
@@ -440,13 +465,16 @@ impl PciScheme {
                 let func = tree.get_mut(&addr).unwrap();
 
                 let request = bincode::deserialize_from(buf).map_err(|_| Error::new(EINVAL))?;
-                let response = crate::driver_handler::DriverHandler::new(
-                    func.inner.clone(),
-                    &mut func.endpoint_header,
-                    &mut func.capabilities,
-                    &*pci_state,
-                )
-                .respond(request);
+                if matches!(
+                    request,
+                    pcid_interface::PcidClientRequest::EnableFeature(_)
+                        | pcid_interface::PcidClientRequest::SetFeatureInfo(_)
+                ) && func.state != FunctionState::Enabled
+                {
+                    return Err(Error::new(EINVAL));
+                }
+                let response =
+                    crate::driver_handler::DriverHandler::new(func, pci_state).respond(request);
 
                 let mut output_bytes = vec![0_u8; 8];
                 bincode::serialize_into(&mut output_bytes, &response)

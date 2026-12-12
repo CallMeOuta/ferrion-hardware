@@ -27,6 +27,20 @@ pub use logger::{file_level, output_level, setup_logging};
 
 static MEMORY_ROOT_FD: OnceLock<libredox::Fd> = OnceLock::new();
 
+pub const DMA_QUARANTINE_CAP_FD: &str = "DMA_QUARANTINE_CAP_FD";
+
+pub fn take_dma_quarantine_cap() -> libredox::Fd {
+    let raw = std::env::var(DMA_QUARANTINE_CAP_FD)
+        .expect("missing DMA quarantine capability")
+        .parse::<usize>()
+        .expect("invalid DMA quarantine descriptor");
+    unsafe { std::env::remove_var(DMA_QUARANTINE_CAP_FD) };
+    let cap = libredox::Fd::new(raw);
+    cap.fcntl(syscall::F_SETFD, libredox::flag::O_CLOEXEC as usize)
+        .expect("failed to set close-on-exec on DMA quarantine descriptor");
+    cap
+}
+
 /// Initializes a file descriptor to be used as the root memory for a driver.
 ///
 /// # Panics
