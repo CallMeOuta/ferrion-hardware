@@ -3,8 +3,6 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, sleep};
-use std::time::Duration;
 
 use common::io::Io as _;
 use driver_block::{
@@ -17,7 +15,7 @@ use log::{error, info};
 use pcid_interface::PciFunctionHandle;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use crate::ide::{AtaCommand, AtaDisk, Channel};
+use crate::ide::{AtaDisk, Channel, Probe};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod ide;
@@ -99,41 +97,18 @@ fn daemon(daemon: daemon::Daemon, pcid_handle: PciFunctionHandle) -> ! {
         // Disable IRQs
         chan.control.write(2);
 
+        let first_disk = disks.len();
         for dev in 0..=1 {
             println!("    - device {}", dev);
 
-            // Select device
-            chan.device_select.write(0xA0 | (dev << 4));
-            sleep(Duration::from_millis(1));
-
-            // ATA identify command
-            chan.command.write(AtaCommand::Identify as u8);
-            sleep(Duration::from_millis(1));
-
-            // Check if device exists
-            if chan.status.read() == 0 {
-                println!("      not found");
-                continue;
-            }
-
-            // Poll for status
-            let error = loop {
-                let status = chan.status.read();
-                if status & 1 != 0 {
-                    // Error
-                    break true;
+            match chan.begin_identify(dev) {
+                Probe::Ready => {}
+                Probe::Skip => continue,
+                Probe::ChannelUnavailable => {
+                    println!("      Disabling channel {chan_i} with a pending command");
+                    disks.truncate(first_disk);
+                    break;
                 }
-                if status & 0x80 == 0 && status & 0x08 != 0 {
-                    // Not busy and data ready
-                    break false;
-                }
-                thread::yield_now();
-            };
-
-            //TODO: probe ATAPI
-            if error {
-                println!("      error");
-                continue;
             }
 
             // Read and print identity

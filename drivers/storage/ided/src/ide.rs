@@ -10,6 +10,14 @@ use driver_block::Disk;
 use syscall::error::{Error, Result, EIO};
 
 const TIMEOUT: Duration = Duration::new(5, 0);
+const IDENTIFY_TIMEOUT: Duration = Duration::new(31, 0);
+const IDENTIFY_SETTLE: Duration = Duration::from_millis(1);
+
+pub(super) enum Probe {
+    Ready,
+    Skip,
+    ChannelUnavailable,
+}
 
 #[repr(u8)]
 pub enum AtaCommand {
@@ -96,6 +104,62 @@ impl Channel {
 
     pub fn secondary_compat(busmaster_base: u16) -> Result<Self> {
         Self::new(0x170, 0x376, busmaster_base)
+    }
+
+    pub(super) fn begin_identify(&mut self, dev: u8) -> Probe {
+        const BUSY: u8 = 0x80;
+        const FAULT: u8 = 0x20;
+        const DATA_REQUEST: u8 = 0x08;
+        const ERROR: u8 = 0x01;
+        const ABORTED: u8 = 0x04;
+        const ATAPI: u16 = 0xEB14;
+
+        self.device_select.write(0xA0 | (dev << 4));
+        thread::sleep(IDENTIFY_SETTLE);
+        self.command.write(AtaCommand::Identify as u8);
+        let start = Instant::now();
+        thread::sleep(IDENTIFY_SETTLE);
+
+        loop {
+            let status = self.status.read();
+            if matches!(status, 0 | 0x7F | 0xFF) {
+                println!("      not found");
+                return Probe::Skip;
+            }
+            if status & BUSY == 0 {
+                if status & (ERROR | FAULT) != 0 {
+                    let error = self.error.read();
+                    let signature = u16::from_le_bytes([self.lba_1.read(), self.lba_2.read()]);
+                    let registers = format_args!(
+                        "status {status:#04x}, error {error:#04x}, signature {signature:#06x}"
+                    );
+                    if status & (ERROR | FAULT | DATA_REQUEST) == ERROR
+                        && error == ABORTED
+                        && signature == ATAPI
+                    {
+                        println!(
+                            "      Skipping unsupported ATAPI packet device (IDENTIFY aborted, {registers})"
+                        );
+                    } else {
+                        println!("      ATA IDENTIFY failed ({registers})");
+                    }
+                    return Probe::Skip;
+                }
+                if status & DATA_REQUEST != 0 {
+                    return Probe::Ready;
+                }
+            }
+            let waited = start.elapsed();
+            if waited >= IDENTIFY_TIMEOUT || (status & BUSY == 0 && waited >= TIMEOUT) {
+                println!("      ATA IDENTIFY timed out (status {status:#04x})");
+                return if status & BUSY != 0 {
+                    Probe::ChannelUnavailable
+                } else {
+                    Probe::Skip
+                };
+            }
+            thread::sleep(IDENTIFY_SETTLE);
+        }
     }
 
     fn check_status(&mut self) -> Result<u8> {
