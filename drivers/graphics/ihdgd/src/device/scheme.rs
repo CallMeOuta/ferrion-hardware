@@ -41,7 +41,7 @@ impl KmsPlaneDriver for Plane {
 
 impl Buffer for GpuBuffer {
     fn size(&self) -> usize {
-        self.size as usize
+        (self.size as usize).next_multiple_of(syscall::PAGE_SIZE)
     }
 }
 
